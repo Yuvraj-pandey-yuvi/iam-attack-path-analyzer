@@ -7,7 +7,6 @@ import pytest
 
 from iampath.account import (
     AccountPermissions,
-    _reject_duplicate_arns,
     build_account_permissions,
     can,
 )
@@ -27,69 +26,12 @@ ERIN = User(name="erin", arn=f"arn:aws:iam::{ACCOUNT}:user/erin")
 FRANK = User(name="frank", arn=f"arn:aws:iam::{ACCOUNT}:user/frank")
 ROLE_A = Role(name="RoleA", arn=f"arn:aws:iam::{ACCOUNT}:role/RoleA", trust_document={})
 ROLE_B = Role(name="RoleB", arn=f"arn:aws:iam::{ACCOUNT}:role/RoleB", trust_document={})
-USER_DEPLOY = User(name="deploy", arn=f"arn:aws:iam::{ACCOUNT}:user/deploy")
-ROLE_DEPLOY = Role(
-    name="deploy", arn=f"arn:aws:iam::{ACCOUNT}:role/deploy", trust_document={}
-)
 
 
 def test_account_permissions_fields_cannot_be_reassigned():
     account = AccountPermissions(statements_by_arn={}, could_not_analyse={})
     with pytest.raises(dataclasses.FrozenInstanceError):
         account.statements_by_arn = {}  # type: ignore[misc]
-
-
-@pytest.mark.parametrize(
-    "snapshot",
-    [
-        pytest.param(Snapshot(account_id=ACCOUNT), id="empty-account"),
-        pytest.param(
-            Snapshot(
-                account_id=ACCOUNT,
-                users=(ERIN, FRANK, USER_DEPLOY),
-                roles=(ROLE_A, ROLE_DEPLOY),
-            ),
-            id="user-and-role-with-same-name-are-fine",
-        ),
-    ],
-)
-def test_unique_arns_are_accepted(snapshot):
-    assert _reject_duplicate_arns(snapshot) is None
-
-
-@pytest.mark.parametrize(
-    ("snapshot", "message"),
-    [
-        pytest.param(
-            Snapshot(
-                account_id=ACCOUNT,
-                users=(ERIN, dataclasses.replace(FRANK, arn=ERIN.arn)),
-            ),
-            f"duplicate ARN {ERIN.arn}: user/erin and user/frank",
-            id="two-users",
-        ),
-        pytest.param(
-            Snapshot(
-                account_id=ACCOUNT,
-                users=(ERIN,),
-                roles=(dataclasses.replace(ROLE_A, arn=ERIN.arn),),
-            ),
-            f"duplicate ARN {ERIN.arn}: user/erin and role/RoleA",
-            id="user-and-role",
-        ),
-        pytest.param(
-            Snapshot(
-                account_id=ACCOUNT,
-                roles=(ROLE_A, dataclasses.replace(ROLE_B, arn=ROLE_A.arn)),
-            ),
-            f"duplicate ARN {ROLE_A.arn}: role/RoleA and role/RoleB",
-            id="two-roles",
-        ),
-    ],
-)
-def test_duplicate_arns_are_rejected(snapshot, message):
-    with pytest.raises(ValueError, match="^" + re.escape(message) + "$"):
-        _reject_duplicate_arns(snapshot)
 
 
 ALLOW_IAM = {"Statement": {"Effect": "Allow", "Action": "iam:*", "Resource": "*"}}
@@ -338,3 +280,12 @@ def test_fixture_snapshot_questions(
 ):
     result = can(fixture_account(fixture_name), principal_arn, action, target_arn)
     assert result.decision is expected
+
+
+def test_duplicate_arn_between_user_and_group_stops_the_build():
+    # D68: the account layer uses the wider check, groups included.
+    clashing_group = Group(name="Developers", arn=ERIN.arn)
+    snapshot = Snapshot(account_id=ACCOUNT, users=(ERIN,), groups=(clashing_group,))
+    message = f"duplicate ARN {ERIN.arn}: user/erin and group/Developers"
+    with pytest.raises(ValueError, match="^" + re.escape(message) + "$"):
+        build_account_permissions(snapshot)

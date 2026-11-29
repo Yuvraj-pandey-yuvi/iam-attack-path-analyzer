@@ -2,7 +2,8 @@
 
 D54: everything is gathered up front, before any rule runs.
 D55: principals are keyed by ARN.
-D58: duplicate ARNs across users and roles reject the whole account.
+D58/D68: duplicate ARNs across users, groups and roles reject the whole
+account (checked by build_label_by_arn).
 """
 
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from iampath.evaluator import (
     gather_role_statements,
     gather_user_statements,
 )
+from iampath.labels import build_label_by_arn
 from iampath.snapshot import Snapshot
 
 
@@ -25,25 +27,13 @@ class AccountPermissions:
     could_not_analyse: dict[str, str]
 
 
-def _reject_duplicate_arns(snapshot: Snapshot) -> None:
-    """D58: every user and role ARN must be unique (checked before gathering)."""
-    principals = [(f"user/{user.name}", user.arn) for user in snapshot.users]
-    principals += [(f"role/{role.name}", role.arn) for role in snapshot.roles]
-    first_owner_by_arn: dict[str, str] = {}
-    for label, arn in principals:
-        first_owner = first_owner_by_arn.get(arn)
-        if first_owner is not None:
-            raise ValueError(f"duplicate ARN {arn}: {first_owner} and {label}")
-        first_owner_by_arn[arn] = label
-
-
 def build_account_permissions(snapshot: Snapshot) -> AccountPermissions:
     """D54: gather every principal once, before any rule runs.
 
     A principal whose policies can't be read (D19/D24) is recorded in
     could_not_analyse with the exact error; the scan carries on with the rest.
     """
-    _reject_duplicate_arns(snapshot)
+    build_label_by_arn(snapshot)  # D58/D68: rejects duplicate ARNs; table unused
     groups_by_name = {group.name: group for group in snapshot.groups}
     policies_by_arn = {policy.arn: policy for policy in snapshot.managed_policies}
     statements_by_arn: dict[str, tuple[Statement, ...]] = {}
