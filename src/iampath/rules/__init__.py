@@ -1,4 +1,8 @@
-"""Escalation rules (Phase 2). RULE_KINDS is the single list of rule numbers (D46)."""
+"""Escalation rules (Phase 2).
+
+RULE_KINDS is the single list of rule numbers (D46).
+RULES maps each BUILT rule number to its function (D62).
+"""
 
 RULE_KINDS = {
     1: "grant",  # iam:CreatePolicyVersion
@@ -23,3 +27,7 @@ RULE_KINDS = {
     20: "reach",  # ssm:SendCommand
     21: "reach",  # iam:PassRole + ecs:RegisterTaskDefinition + RunTask
 }
+
+# D62: rule number -> rule function, for BUILT rules only.
+# The set of built rules is RULES.keys(); each new rule adds one line here.
+RULES = {}
