@@ -8,7 +8,9 @@ D58: duplicate ARNs across users and roles reject the whole account.
 from dataclasses import dataclass
 
 from iampath.evaluator import (
+    EvaluationResult,
     Statement,
+    evaluate_statements,
     gather_role_statements,
     gather_user_statements,
 )
@@ -61,3 +63,24 @@ def build_account_permissions(snapshot: Snapshot) -> AccountPermissions:
     return AccountPermissions(
         statements_by_arn=statements_by_arn, could_not_analyse=could_not_analyse
     )
+
+
+def can(
+    account: AccountPermissions, principal_arn: str, action: str, arn: str
+) -> EvaluationResult:
+    """Ask one question: may this principal do `action` on `arn`?
+
+    D56: only principals in statements_by_arn may be asked. Anything else is a
+    bug in the calling rule, so it raises KeyError - never a guessed answer.
+    """
+    statements = account.statements_by_arn.get(principal_arn)
+    if statements is None:
+        if principal_arn in account.could_not_analyse:
+            reason = (
+                "it could not be analysed (rules must only ask about "
+                "principals in statements_by_arn)"
+            )
+        else:
+            reason = "not a user or role in this snapshot"
+        raise KeyError(f"no statements for {principal_arn}: {reason}")
+    return evaluate_statements(statements, action, arn)

@@ -7,8 +7,9 @@ from iampath.account import (
     AccountPermissions,
     _reject_duplicate_arns,
     build_account_permissions,
+    can,
 )
-from iampath.evaluator import normalize_policy_document
+from iampath.evaluator import Decision, normalize_policy_document
 from iampath.snapshot import (
     Group,
     InlinePolicy,
@@ -180,3 +181,60 @@ def test_our_own_bugs_are_not_recorded_as_could_not_analyse():
     not_a_policy = dataclasses.replace(ERIN, inline_policies=("oops",))
     with pytest.raises(AttributeError):
         build_account_permissions(account_with(users=(not_a_policy,)))
+
+
+def three_principal_account():
+    # erin: iam:* (+ logs:* via Developers); frank: no policies at all;
+    # RoleB: points at a managed policy that is missing -> could not analyse.
+    return build_account_permissions(
+        account_with(users=(ERIN_WITH_POLICIES, FRANK), roles=(ROLE_B_MISSING_POLICY,))
+    )
+
+
+@pytest.mark.parametrize(
+    ("principal_arn", "action", "expected"),
+    [
+        pytest.param(ERIN.arn, "iam:CreateUser", Decision.ALLOW, id="allowed"),
+        pytest.param(
+            ERIN.arn, "s3:GetObject", Decision.IMPLICIT_DENY, id="not-allowed"
+        ),
+        pytest.param(
+            FRANK.arn,
+            "iam:CreateUser",
+            Decision.IMPLICIT_DENY,
+            id="empty-pile-is-a-real-answer",
+        ),
+    ],
+)
+def test_can_answers_from_the_principal_statements(principal_arn, action, expected):
+    result = can(three_principal_account(), principal_arn, action, "*")
+    assert result.decision is expected
+
+
+def test_can_returns_the_evidence():
+    result = can(three_principal_account(), ERIN.arn, "iam:CreateUser", "*")
+    assert result.matched_statements == normalize_policy_document(ALLOW_IAM)
+    assert result.conditional is False
+
+
+@pytest.mark.parametrize(
+    ("principal_arn", "message"),
+    [
+        pytest.param(
+            ROLE_B.arn,
+            f"no statements for {ROLE_B.arn}: it could not be analysed "
+            "(rules must only ask about principals in statements_by_arn)",
+            id="could-not-analyse",
+        ),
+        pytest.param(
+            f"arn:aws:iam::{ACCOUNT}:user/ernn",
+            f"no statements for arn:aws:iam::{ACCOUNT}:user/ernn: "
+            "not a user or role in this snapshot",
+            id="not-in-snapshot",
+        ),
+    ],
+)
+def test_can_refuses_principals_without_statements(principal_arn, message):
+    # str(KeyError("text")) is "'text'" (quoted), so match the quoted form.
+    with pytest.raises(KeyError, match="^" + re.escape(repr(message)) + "$"):
+        can(three_principal_account(), principal_arn, "iam:CreateUser", "*")
