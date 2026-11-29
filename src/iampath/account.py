@@ -7,7 +7,11 @@ D58: duplicate ARNs across users and roles reject the whole account.
 
 from dataclasses import dataclass
 
-from iampath.evaluator import Statement
+from iampath.evaluator import (
+    Statement,
+    gather_role_statements,
+    gather_user_statements,
+)
 from iampath.snapshot import Snapshot
 
 
@@ -29,3 +33,31 @@ def _reject_duplicate_arns(snapshot: Snapshot) -> None:
         if first_owner is not None:
             raise ValueError(f"duplicate ARN {arn}: {first_owner} and {label}")
         first_owner_by_arn[arn] = label
+
+
+def build_account_permissions(snapshot: Snapshot) -> AccountPermissions:
+    """D54: gather every principal once, before any rule runs.
+
+    A principal whose policies can't be read (D19/D24) is recorded in
+    could_not_analyse with the exact error; the scan carries on with the rest.
+    """
+    _reject_duplicate_arns(snapshot)
+    groups_by_name = {group.name: group for group in snapshot.groups}
+    policies_by_arn = {policy.arn: policy for policy in snapshot.managed_policies}
+    statements_by_arn: dict[str, tuple[Statement, ...]] = {}
+    could_not_analyse: dict[str, str] = {}
+    for user in snapshot.users:
+        try:
+            statements_by_arn[user.arn] = gather_user_statements(
+                user, groups_by_name, policies_by_arn
+            )
+        except ValueError as error:
+            could_not_analyse[user.arn] = str(error)
+    for role in snapshot.roles:
+        try:
+            statements_by_arn[role.arn] = gather_role_statements(role, policies_by_arn)
+        except ValueError as error:
+            could_not_analyse[role.arn] = str(error)
+    return AccountPermissions(
+        statements_by_arn=statements_by_arn, could_not_analyse=could_not_analyse
+    )

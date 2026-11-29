@@ -3,8 +3,20 @@ import re
 
 import pytest
 
-from iampath.account import AccountPermissions, _reject_duplicate_arns
-from iampath.snapshot import Role, Snapshot, User
+from iampath.account import (
+    AccountPermissions,
+    _reject_duplicate_arns,
+    build_account_permissions,
+)
+from iampath.evaluator import normalize_policy_document
+from iampath.snapshot import (
+    Group,
+    InlinePolicy,
+    ManagedPolicy,
+    Role,
+    Snapshot,
+    User,
+)
 
 ACCOUNT = "111122223333"
 ERIN = User(name="erin", arn=f"arn:aws:iam::{ACCOUNT}:user/erin")
@@ -74,3 +86,97 @@ def test_unique_arns_are_accepted(snapshot):
 def test_duplicate_arns_are_rejected(snapshot, message):
     with pytest.raises(ValueError, match="^" + re.escape(message) + "$"):
         _reject_duplicate_arns(snapshot)
+
+
+ALLOW_IAM = {"Statement": {"Effect": "Allow", "Action": "iam:*", "Resource": "*"}}
+ALLOW_LOGS = {"Statement": {"Effect": "Allow", "Action": "logs:*", "Resource": "*"}}
+ALLOW_S3 = {"Statement": {"Effect": "Allow", "Action": "s3:*", "Resource": "*"}}
+READ_LOGS = ManagedPolicy(
+    arn=f"arn:aws:iam::{ACCOUNT}:policy/ReadLogs", default_document=ALLOW_LOGS
+)
+DEVELOPERS = Group(
+    name="Developers",
+    arn=f"arn:aws:iam::{ACCOUNT}:group/Developers",
+    managed_arns=(READ_LOGS.arn,),
+)
+ERIN_WITH_POLICIES = dataclasses.replace(
+    ERIN,
+    inline_policies=(InlinePolicy(name="Iam", document=ALLOW_IAM),),
+    group_names=("Developers",),
+)
+ROLE_A_WITH_POLICY = dataclasses.replace(
+    ROLE_A, inline_policies=(InlinePolicy(name="S3", document=ALLOW_S3),)
+)
+FRANK_TYPO = dataclasses.replace(FRANK, group_names=("Develpers",))
+MISSING_POLICY_ARN = f"arn:aws:iam::{ACCOUNT}:policy/Missing"
+ROLE_B_MISSING_POLICY = dataclasses.replace(ROLE_B, managed_arns=(MISSING_POLICY_ARN,))
+
+
+def account_with(users=(), roles=()):
+    return Snapshot(
+        account_id=ACCOUNT,
+        users=users,
+        roles=roles,
+        groups=(DEVELOPERS,),
+        managed_policies=(READ_LOGS,),
+    )
+
+
+def test_healthy_account_gives_every_principal_its_pile():
+    account = build_account_permissions(
+        account_with(users=(ERIN_WITH_POLICIES,), roles=(ROLE_A_WITH_POLICY,))
+    )
+    assert account.statements_by_arn == {
+        ERIN.arn: normalize_policy_document(ALLOW_IAM)
+        + normalize_policy_document(ALLOW_LOGS),
+        ROLE_A.arn: normalize_policy_document(ALLOW_S3),
+    }
+    assert account.could_not_analyse == {}
+
+
+def test_principal_without_policies_gets_an_empty_pile():
+    account = build_account_permissions(account_with(users=(FRANK,)))
+    assert account.statements_by_arn == {FRANK.arn: ()}
+    assert account.could_not_analyse == {}
+
+
+def test_broken_user_is_recorded_and_the_scan_continues():
+    account = build_account_permissions(
+        account_with(users=(FRANK_TYPO, ERIN_WITH_POLICIES))
+    )
+    assert account.could_not_analyse == {
+        FRANK.arn: "user/frank: group Develpers not found in snapshot"
+    }
+    assert list(account.statements_by_arn) == [ERIN.arn]
+
+
+def test_broken_role_is_recorded():
+    account = build_account_permissions(
+        account_with(roles=(ROLE_B_MISSING_POLICY, ROLE_A_WITH_POLICY))
+    )
+    assert account.could_not_analyse == {
+        ROLE_B.arn: f"role/RoleB: managed policy {MISSING_POLICY_ARN} "
+        "not found in snapshot"
+    }
+    assert list(account.statements_by_arn) == [ROLE_A.arn]
+
+
+def test_duplicate_arn_is_caught_even_when_one_principal_is_broken():
+    # Without the upfront check (D58) erin would land in statements_by_arn and the
+    # broken copy in could_not_analyse: no key written twice, so no clash noticed.
+    broken_copy = dataclasses.replace(FRANK_TYPO, arn=ERIN.arn)
+    with pytest.raises(
+        ValueError,
+        match="^"
+        + re.escape(f"duplicate ARN {ERIN.arn}: user/erin and user/frank")
+        + "$",
+    ):
+        build_account_permissions(account_with(users=(ERIN, broken_copy)))
+
+
+def test_our_own_bugs_are_not_recorded_as_could_not_analyse():
+    # D19: only ValueError (bad data) is caught. A non-InlinePolicy in the tuple is
+    # a programming mistake -> AttributeError must crash loudly.
+    not_a_policy = dataclasses.replace(ERIN, inline_policies=("oops",))
+    with pytest.raises(AttributeError):
+        build_account_permissions(account_with(users=(not_a_policy,)))
