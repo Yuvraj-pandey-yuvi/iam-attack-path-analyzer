@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from iampath.account import AccountPermissions, build_account_permissions
 from iampath.rules import RULE_KINDS
 from iampath.snapshot import Snapshot, load_snapshot
 
@@ -289,7 +290,15 @@ def read_expected(path: Path) -> ExpectedResults:
     return results
 
 
-SECTIONS = ("structure", "snapshot", "edges", "admins", "shortest_paths", "can_reach")
+SECTIONS = (
+    "structure",
+    "snapshot",
+    "permissions",
+    "edges",
+    "admins",
+    "shortest_paths",
+    "can_reach",
+)
 NOT_BUILT_YET = {
     "edges": "rules not built yet (steps 4-7)",
     "admins": "admin marking not built yet (step 9)",
@@ -322,6 +331,17 @@ def fixture_rows(root: Path) -> list:
     return rows
 
 
+def read_permissions(snapshot: Snapshot, label: str) -> AccountPermissions:
+    try:
+        account = build_account_permissions(snapshot)
+    except ValueError as error:
+        raise ValueError(f"{label}: {error}") from error
+    if account.could_not_analyse:
+        problems = "; ".join(account.could_not_analyse.values())
+        raise ValueError(f"{label}: could not analyse: {problems}")
+    return account
+
+
 def check_section(found: FoundFixture, section: str) -> None:
     if found.problems:
         raise ValueError(f"{found.name}: " + "; ".join(found.problems))
@@ -338,9 +358,17 @@ def check_section(found: FoundFixture, section: str) -> None:
         read_snapshot_file(snapshot_path)
         return
     try:
-        read_snapshot_file(snapshot_path)
+        snapshot = read_snapshot_file(snapshot_path)
     except ValueError:
         pytest.skip("snapshot invalid: see snapshot row")
+    permissions_label = f"{found.name}/snapshot.json"
+    if section == "permissions":
+        read_permissions(snapshot, permissions_label)
+        return
+    try:
+        read_permissions(snapshot, permissions_label)
+    except ValueError:
+        pytest.skip("permissions invalid: see permissions row")
     pytest.skip(NOT_BUILT_YET[section])
 
 
@@ -876,6 +904,7 @@ def test_fixture_rows_give_broken_items_only_a_structure_row(tmp_path):
     assert [row.id for row in fixture_rows(tmp_path)] == [
         "a_case-structure",
         "a_case-snapshot",
+        "a_case-permissions",
         "a_case-edges",
         "a_case-admins",
         "a_case-shortest_paths",
@@ -934,3 +963,77 @@ def test_check_section_skips_sections_not_built_yet(tmp_path, section):
 @pytest.mark.parametrize(("found", "section"), fixture_rows(FIXTURES_DIR))
 def test_fixture(found, section):
     check_section(found, section)
+
+
+BROKEN_PRINCIPALS = json.dumps(
+    {
+        "account_id": "111122223333",
+        "users": [
+            {
+                "name": "erin",
+                "arn": "arn:aws:iam::111122223333:user/erin",
+                "group_names": ["Develpers"],
+            }
+        ],
+        "roles": [
+            {
+                "name": "Deploy",
+                "arn": "arn:aws:iam::111122223333:role/Deploy",
+                "trust_document": {},
+                "managed_arns": ["arn:aws:iam::111122223333:policy/Gone"],
+            }
+        ],
+    }
+)
+DUPLICATE_ARN = json.dumps(
+    {
+        "account_id": "111122223333",
+        "users": [{"name": "deploy", "arn": "arn:aws:iam::111122223333:user/deploy"}],
+        "roles": [
+            {
+                "name": "deploy",
+                "arn": "arn:aws:iam::111122223333:user/deploy",
+                "trust_document": {},
+            }
+        ],
+    }
+)
+
+
+def test_check_section_permissions_passes_a_clean_snapshot(tmp_path):
+    check_section(make_case(tmp_path, VALID_TEXT, MINIMAL_SNAPSHOT), "permissions")
+
+
+def test_check_section_permissions_lists_every_broken_principal(tmp_path):
+    found = make_case(tmp_path, VALID_TEXT, BROKEN_PRINCIPALS)
+    message = (
+        "case/snapshot.json: could not analyse: "
+        "user/erin: group Develpers not found in snapshot; "
+        "role/Deploy: managed policy arn:aws:iam::111122223333:policy/Gone "
+        "not found in snapshot"
+    )
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        check_section(found, "permissions")
+
+
+def test_check_section_permissions_fails_a_duplicate_arn(tmp_path):
+    found = make_case(tmp_path, VALID_TEXT, DUPLICATE_ARN)
+    message = (
+        "case/snapshot.json: duplicate ARN arn:aws:iam::111122223333:user/deploy: "
+        "user/deploy and role/deploy"
+    )
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        check_section(found, "permissions")
+
+
+@pytest.mark.parametrize("section", sorted(NOT_BUILT_YET))
+def test_check_section_skips_later_rows_after_broken_principals(tmp_path, section):
+    found = make_case(tmp_path, VALID_TEXT, BROKEN_PRINCIPALS)
+    with pytest.raises(pytest.skip.Exception, match="permissions invalid"):
+        check_section(found, section)
+
+
+def test_check_section_skips_later_rows_after_a_duplicate_arn(tmp_path):
+    found = make_case(tmp_path, VALID_TEXT, DUPLICATE_ARN)
+    with pytest.raises(pytest.skip.Exception, match="permissions invalid"):
+        check_section(found, "edges")
