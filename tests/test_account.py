@@ -1,5 +1,7 @@
 import dataclasses
+import json
 import re
+from pathlib import Path
 
 import pytest
 
@@ -17,6 +19,7 @@ from iampath.snapshot import (
     Role,
     Snapshot,
     User,
+    load_snapshot,
 )
 
 ACCOUNT = "111122223333"
@@ -238,3 +241,100 @@ def test_can_refuses_principals_without_statements(principal_arn, message):
     # str(KeyError("text")) is "'text'" (quoted), so match the quoted form.
     with pytest.raises(KeyError, match="^" + re.escape(repr(message)) + "$"):
         can(three_principal_account(), principal_arn, "iam:CreateUser", "*")
+
+
+# --- D60: end to end on real snapshot files (file -> loader -> builder -> can) ---
+FIXTURES = Path(__file__).parent / "fixtures"
+RULE03 = "rule03_grant_to_other_user_only"
+RULE14 = "rule14_assume_role_chain"
+ADMIN_ROLE_ARN = f"arn:aws:iam::{ACCOUNT}:role/AdminRole"
+
+
+def fixture_account(fixture_name):
+    text = (FIXTURES / fixture_name / "snapshot.json").read_text(encoding="utf-8")
+    return build_account_permissions(load_snapshot(json.loads(text)))
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "principals"),
+    [
+        pytest.param(RULE03, {ERIN.arn, FRANK.arn}, id="rule03"),
+        pytest.param(RULE14, {ERIN.arn, ROLE_A.arn, ADMIN_ROLE_ARN}, id="rule14"),
+    ],
+)
+def test_fixture_snapshot_every_principal_is_analysed(fixture_name, principals):
+    account = fixture_account(fixture_name)
+    assert set(account.statements_by_arn) == principals
+    assert account.could_not_analyse == {}
+
+
+def test_fixture_user_without_policies_has_empty_pile():
+    assert fixture_account(RULE03).statements_by_arn[FRANK.arn] == ()
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "principal_arn", "action", "target_arn", "expected"),
+    [
+        pytest.param(
+            RULE03,
+            ERIN.arn,
+            "iam:AttachUserPolicy",
+            FRANK.arn,
+            Decision.ALLOW,
+            id="rule03-erin-attach-to-frank",
+        ),
+        pytest.param(
+            RULE03,
+            ERIN.arn,
+            "iam:AttachUserPolicy",
+            ERIN.arn,
+            Decision.IMPLICIT_DENY,
+            id="rule03-erin-not-to-herself",
+        ),
+        pytest.param(
+            RULE14,
+            ERIN.arn,
+            "sts:AssumeRole",
+            ROLE_A.arn,
+            Decision.ALLOW,
+            id="rule14-erin-assume-role-a",
+        ),
+        pytest.param(
+            RULE14,
+            ERIN.arn,
+            "sts:AssumeRole",
+            ADMIN_ROLE_ARN,
+            Decision.IMPLICIT_DENY,
+            id="rule14-erin-no-shortcut-to-admin",
+        ),
+        pytest.param(
+            RULE14,
+            ROLE_A.arn,
+            "sts:AssumeRole",
+            ADMIN_ROLE_ARN,
+            Decision.ALLOW,
+            id="rule14-role-a-assume-admin",
+        ),
+        pytest.param(
+            RULE14,
+            ADMIN_ROLE_ARN,
+            "iam:CreateUser",
+            "*",
+            Decision.ALLOW,
+            id="rule14-admin-can-do-anything",
+        ),
+        pytest.param(
+            RULE14,
+            ROLE_A.arn,
+            "iam:CreateUser",
+            "*",
+            Decision.IMPLICIT_DENY,
+            id="rule14-role-a-is-not-admin",
+        ),
+    ],
+)
+def test_fixture_snapshot_questions(
+    fixture_name, principal_arn, action, target_arn, expected
+):
+    result = can(fixture_account(fixture_name), principal_arn, action, target_arn)
+    assert result.decision is expected
