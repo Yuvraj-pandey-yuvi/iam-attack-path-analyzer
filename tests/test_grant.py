@@ -6,6 +6,7 @@ from iampath.rules.grant import (
     attach_group_policy,
     attach_role_policy,
     attach_user_policy,
+    put_group_policy,
     put_user_policy,
 )
 from iampath.snapshot import Group, InlinePolicy, Role, Snapshot, User
@@ -223,3 +224,37 @@ def test_rule6_targets_users_only_including_yourself():
     erin = user("erin", statement("Allow", PUT_USER, "*"))
     _, edges = run_rule6(ERIN_ARN, erin, user("frank"))
     assert ends(edges) == [(ERIN_ARN, ERIN_ARN, 6), (ERIN_ARN, FRANK_ARN, 6)]
+
+
+PUT_GROUP = "iam:PutGroupPolicy"
+
+
+def run_rule7(asker_arn, *users):
+    snapshot = Snapshot(account_id=ACCOUNT, users=users, groups=TWO_GROUPS)
+    account = build_account_permissions(snapshot)
+    return account, put_group_policy(account, snapshot, asker_arn)
+
+
+def test_rule7_grants_only_to_the_group_the_policy_names():
+    erin = user("erin", statement("Allow", PUT_GROUP, DEVELOPERS_ARN))
+    account, edges = run_rule7(ERIN_ARN, erin, user("frank"))
+    evidence = (can(account, ERIN_ARN, PUT_GROUP, DEVELOPERS_ARN),)
+    assert edges == [Edge(ERIN_ARN, DEVELOPERS_ARN, 7, evidence)]
+
+
+def test_rule7_finds_nothing_without_the_permission():
+    _, edges = run_rule7(ERIN_ARN, user("erin"), user("frank"))
+    assert edges == []
+
+
+def test_rule7_is_not_fooled_by_rule4s_action():
+    # Copy-paste trap: AttachGroupPolicy (rule 4) must not count for rule 7.
+    erin = user("erin", statement("Allow", ATTACH_GROUP, DEVELOPERS_ARN))
+    _, edges = run_rule7(ERIN_ARN, erin, user("frank"))
+    assert edges == []
+
+
+def test_rule7_targets_groups_only_never_users():
+    erin = user("erin", statement("Allow", PUT_GROUP, "*"))
+    _, edges = run_rule7(ERIN_ARN, erin, user("frank"))
+    assert ends(edges) == [(ERIN_ARN, DEVELOPERS_ARN, 7), (ERIN_ARN, ADMINS_ARN, 7)]
