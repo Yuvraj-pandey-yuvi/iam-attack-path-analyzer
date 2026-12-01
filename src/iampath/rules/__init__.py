@@ -2,7 +2,14 @@
 
 RULE_KINDS is the single list of rule numbers (D46).
 RULES maps each BUILT rule number to its function (D62).
+find_edges runs rules for every analysed principal (D69).
 """
+
+from collections.abc import Callable, Mapping
+
+from iampath.account import AccountPermissions
+from iampath.edges import Edge
+from iampath.snapshot import Snapshot
 
 RULE_KINDS = {
     1: "grant",  # iam:CreatePolicyVersion
@@ -28,6 +35,20 @@ RULE_KINDS = {
     21: "reach",  # iam:PassRole + ecs:RegisterTaskDefinition + RunTask
 }
 
+# D69: every rule has this shape - one asker in, that asker's edges out.
+Rule = Callable[[AccountPermissions, Snapshot, str], list[Edge]]
+
 # D62: rule number -> rule function, for BUILT rules only.
 # The set of built rules is RULES.keys(); each new rule adds one line here.
-RULES = {}
+RULES: dict[int, Rule] = {}
+
+
+def find_edges(
+    account: AccountPermissions, snapshot: Snapshot, rules: Mapping[int, Rule]
+) -> list[Edge]:
+    """D69: the ONLY loop over askers - analysed principals only (D56)."""
+    edges: list[Edge] = []
+    for asker_arn in account.statements_by_arn:
+        for rule in rules.values():
+            edges.extend(rule(account, snapshot, asker_arn))
+    return edges
