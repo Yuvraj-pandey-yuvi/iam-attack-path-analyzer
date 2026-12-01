@@ -35,3 +35,11 @@ def attach_user_policy(
     """
     user_arns = [user.arn for user in snapshot.users]
     return _grant_to_each(account, asker_arn, "iam:AttachUserPolicy", user_arns, 3)
+
+
+def attach_group_policy(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 4: iam:AttachGroupPolicy on a group -> grant line to that group."""
+    group_arns = [group.arn for group in snapshot.groups]
+    return _grant_to_each(account, asker_arn, "iam:AttachGroupPolicy", group_arns, 4)

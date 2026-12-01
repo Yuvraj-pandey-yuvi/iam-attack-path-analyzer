@@ -2,8 +2,8 @@
 
 from iampath.account import build_account_permissions, can
 from iampath.edges import Edge
-from iampath.rules.grant import attach_user_policy
-from iampath.snapshot import InlinePolicy, Snapshot, User
+from iampath.rules.grant import attach_group_policy, attach_user_policy
+from iampath.snapshot import Group, InlinePolicy, Snapshot, User
 
 ACCOUNT = "111122223333"
 ERIN_ARN = f"arn:aws:iam::{ACCOUNT}:user/erin"
@@ -94,3 +94,38 @@ def test_rule3_wildcard_resource_reaches_every_user_in_snapshot_order():
     erin = user("erin", statement("Allow", ATTACH, f"arn:aws:iam::{ACCOUNT}:user/*"))
     _, edges = run_rule3(ERIN_ARN, erin, user("frank"))
     assert ends(edges) == [(ERIN_ARN, ERIN_ARN, 3), (ERIN_ARN, FRANK_ARN, 3)]
+
+
+DEVELOPERS_ARN = f"arn:aws:iam::{ACCOUNT}:group/Developers"
+ADMINS_ARN = f"arn:aws:iam::{ACCOUNT}:group/Admins"
+TWO_GROUPS = (
+    Group(name="Developers", arn=DEVELOPERS_ARN),
+    Group(name="Admins", arn=ADMINS_ARN),
+)
+ATTACH_GROUP = "iam:AttachGroupPolicy"
+
+
+def run_rule4(asker_arn, *users):
+    snapshot = Snapshot(account_id=ACCOUNT, users=users, groups=TWO_GROUPS)
+    account = build_account_permissions(snapshot)
+    return account, attach_group_policy(account, snapshot, asker_arn)
+
+
+def test_rule4_grants_only_to_the_group_the_policy_names():
+    # Full Edge equality: rule=4 closes the "helper hard-codes 3" gap (4f-i).
+    erin = user("erin", statement("Allow", ATTACH_GROUP, DEVELOPERS_ARN))
+    account, edges = run_rule4(ERIN_ARN, erin, user("frank"))
+    evidence = (can(account, ERIN_ARN, ATTACH_GROUP, DEVELOPERS_ARN),)
+    assert edges == [Edge(ERIN_ARN, DEVELOPERS_ARN, 4, evidence)]
+
+
+def test_rule4_finds_nothing_without_the_permission():
+    _, edges = run_rule4(ERIN_ARN, user("erin"), user("frank"))
+    assert edges == []
+
+
+def test_rule4_targets_groups_only_never_users():
+    # Resource "*" matches users too - only groups may appear.
+    erin = user("erin", statement("Allow", ATTACH_GROUP, "*"))
+    _, edges = run_rule4(ERIN_ARN, erin, user("frank"))
+    assert ends(edges) == [(ERIN_ARN, DEVELOPERS_ARN, 4), (ERIN_ARN, ADMINS_ARN, 4)]
