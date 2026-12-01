@@ -3,6 +3,7 @@
 from iampath.account import build_account_permissions, can
 from iampath.edges import Edge
 from iampath.rules.grant import (
+    add_user_to_group,
     attach_group_policy,
     attach_role_policy,
     attach_user_policy,
@@ -298,3 +299,37 @@ def test_rule8_targets_roles_only_never_users():
         (ERIN_ARN, DEPLOY_ROLE_ARN, 8),
         (ERIN_ARN, AUDIT_ROLE_ARN, 8),
     ]
+
+
+ADD_TO_GROUP = "iam:AddUserToGroup"
+
+
+def run_rule9(asker_arn, *users):
+    snapshot = Snapshot(account_id=ACCOUNT, users=users, groups=TWO_GROUPS)
+    account = build_account_permissions(snapshot)
+    return account, add_user_to_group(account, snapshot, asker_arn)
+
+
+def test_rule9_grants_only_to_the_group_the_policy_names():
+    erin = user("erin", statement("Allow", ADD_TO_GROUP, ADMINS_ARN))
+    account, edges = run_rule9(ERIN_ARN, erin, user("frank"))
+    evidence = (can(account, ERIN_ARN, ADD_TO_GROUP, ADMINS_ARN),)
+    assert edges == [Edge(ERIN_ARN, ADMINS_ARN, 9, evidence)]
+
+
+def test_rule9_finds_nothing_without_the_permission():
+    _, edges = run_rule9(ERIN_ARN, user("erin"), user("frank"))
+    assert edges == []
+
+
+def test_rule9_is_not_fooled_by_rule4s_action():
+    # Copy-paste trap: AttachGroupPolicy (rule 4) must not count for rule 9.
+    erin = user("erin", statement("Allow", ATTACH_GROUP, ADMINS_ARN))
+    _, edges = run_rule9(ERIN_ARN, erin, user("frank"))
+    assert edges == []
+
+
+def test_rule9_targets_groups_only_never_users():
+    erin = user("erin", statement("Allow", ADD_TO_GROUP, "*"))
+    _, edges = run_rule9(ERIN_ARN, erin, user("frank"))
+    assert ends(edges) == [(ERIN_ARN, DEVELOPERS_ARN, 9), (ERIN_ARN, ADMINS_ARN, 9)]

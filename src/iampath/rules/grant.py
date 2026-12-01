@@ -75,3 +75,15 @@ def put_role_policy(
     """Rule 8: iam:PutRolePolicy on a role -> grant line to that role."""
     role_arns = [role.arn for role in snapshot.roles]
     return _grant_to_each(account, asker_arn, "iam:PutRolePolicy", role_arns, 8)
+
+
+def add_user_to_group(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 9: iam:AddUserToGroup on a group -> grant line to that group.
+
+    AWS checks only the group, so the asker can add anyone - herself
+    included (D74: admin marking reads this line as "can join").
+    """
+    group_arns = [group.arn for group in snapshot.groups]
+    return _grant_to_each(account, asker_arn, "iam:AddUserToGroup", group_arns, 9)

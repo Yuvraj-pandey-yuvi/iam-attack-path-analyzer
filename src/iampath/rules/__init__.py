@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from iampath.account import AccountPermissions
 from iampath.edges import Edge
 from iampath.rules.grant import (
+    add_user_to_group,
     attach_group_policy,
     attach_role_policy,
     attach_user_policy,
@@ -55,6 +56,7 @@ RULES: dict[int, Rule] = {
     6: put_user_policy,
     7: put_group_policy,
     8: put_role_policy,
+    9: add_user_to_group,
 }
 
 
