@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 
 from iampath.account import AccountPermissions
 from iampath.edges import Edge
+from iampath.rules.grant import attach_user_policy
 from iampath.snapshot import Snapshot
 
 RULE_KINDS = {
@@ -40,7 +41,9 @@ Rule = Callable[[AccountPermissions, Snapshot, str], list[Edge]]
 
 # D62: rule number -> rule function, for BUILT rules only.
 # The set of built rules is RULES.keys(); each new rule adds one line here.
-RULES: dict[int, Rule] = {}
+RULES: dict[int, Rule] = {
+    3: attach_user_policy,
+}
 
 
 def find_edges(

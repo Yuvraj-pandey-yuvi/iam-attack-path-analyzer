@@ -1,0 +1,96 @@
+"""Grant rules 1-9 (Phase 2 step 4, D69, D71)."""
+
+from iampath.account import build_account_permissions, can
+from iampath.edges import Edge
+from iampath.rules.grant import attach_user_policy
+from iampath.snapshot import InlinePolicy, Snapshot, User
+
+ACCOUNT = "111122223333"
+ERIN_ARN = f"arn:aws:iam::{ACCOUNT}:user/erin"
+FRANK_ARN = f"arn:aws:iam::{ACCOUNT}:user/frank"
+DAVE_ARN = f"arn:aws:iam::{ACCOUNT}:user/dave"
+ATTACH = "iam:AttachUserPolicy"
+
+
+def statement(effect, action, resource, condition=None):
+    result = {"Effect": effect, "Action": action, "Resource": resource}
+    if condition is not None:
+        result["Condition"] = condition
+    return result
+
+
+def user(name, *statements, group_names=()):
+    """A user whose one inline policy holds the given statements (if any)."""
+    inline = ()
+    if statements:
+        document = {"Version": "2012-10-17", "Statement": list(statements)}
+        inline = (InlinePolicy(name="test", document=document),)
+    return User(
+        name=name,
+        arn=f"arn:aws:iam::{ACCOUNT}:user/{name}",
+        inline_policies=inline,
+        group_names=group_names,
+    )
+
+
+def run_rule3(asker_arn, *users):
+    snapshot = Snapshot(account_id=ACCOUNT, users=users)
+    account = build_account_permissions(snapshot)
+    return account, attach_user_policy(account, snapshot, asker_arn)
+
+
+def ends(edges):
+    return [(edge.source, edge.target, edge.rule) for edge in edges]
+
+
+def test_rule3_grants_only_to_the_user_the_policy_names():
+    erin = user("erin", statement("Allow", ATTACH, FRANK_ARN))
+    account, edges = run_rule3(ERIN_ARN, erin, user("frank"))
+    evidence = (can(account, ERIN_ARN, ATTACH, FRANK_ARN),)
+    assert edges == [Edge(ERIN_ARN, FRANK_ARN, 3, evidence)]
+
+
+def test_rule3_keeps_a_grant_to_yourself():
+    # D71 / design test #2: dave can attach policies to himself.
+    dave = user("dave", statement("Allow", ATTACH, DAVE_ARN))
+    _, edges = run_rule3(DAVE_ARN, dave, user("frank"))
+    assert ends(edges) == [(DAVE_ARN, DAVE_ARN, 3)]
+
+
+def test_rule3_finds_nothing_without_the_permission():
+    _, edges = run_rule3(ERIN_ARN, user("erin"), user("frank"))
+    assert edges == []
+
+
+def test_rule3_keeps_a_conditional_allow_and_flags_it():
+    # D18: show the possible path, flagged as conditional.
+    mfa = {"Bool": {"aws:MultiFactorAuthPresent": "true"}}
+    erin = user("erin", statement("Allow", ATTACH, FRANK_ARN, condition=mfa))
+    _, edges = run_rule3(ERIN_ARN, erin, user("frank"))
+    assert ends(edges) == [(ERIN_ARN, FRANK_ARN, 3)]
+    assert edges[0].evidence[0].conditional is True
+
+
+def test_rule3_explicit_deny_wins():
+    erin = user(
+        "erin",
+        statement("Allow", "iam:*", "*"),
+        statement("Deny", ATTACH, "*"),
+    )
+    _, edges = run_rule3(ERIN_ARN, erin, user("frank"))
+    assert edges == []
+
+
+def test_rule3_targets_a_user_that_could_not_be_analysed():
+    # Only the ASKER's permissions matter; frank's broken group doesn't.
+    erin = user("erin", statement("Allow", ATTACH, FRANK_ARN))
+    frank = user("frank", group_names=("Develpers",))
+    account, edges = run_rule3(ERIN_ARN, erin, frank)
+    assert FRANK_ARN in account.could_not_analyse
+    assert ends(edges) == [(ERIN_ARN, FRANK_ARN, 3)]
+
+
+def test_rule3_wildcard_resource_reaches_every_user_in_snapshot_order():
+    erin = user("erin", statement("Allow", ATTACH, f"arn:aws:iam::{ACCOUNT}:user/*"))
+    _, edges = run_rule3(ERIN_ARN, erin, user("frank"))
+    assert ends(edges) == [(ERIN_ARN, ERIN_ARN, 3), (ERIN_ARN, FRANK_ARN, 3)]
