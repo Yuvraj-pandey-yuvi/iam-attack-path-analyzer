@@ -128,3 +128,21 @@ def create_policy_version(
     return _grant_through_policies(
         account, snapshot, asker_arn, "iam:CreatePolicyVersion", policy_arns, 1
     )
+
+
+def set_default_policy_version(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 2: iam:SetDefaultPolicyVersion -> line to each holder.
+
+    D76: only policies WITH old versions count - the asker can only switch to
+    a version that exists; admin marking checks those versions.
+    """
+    policy_arns = [
+        policy.arn
+        for policy in snapshot.managed_policies
+        if policy.arn in snapshot.inactive_versions_by_arn
+    ]
+    return _grant_through_policies(
+        account, snapshot, asker_arn, "iam:SetDefaultPolicyVersion", policy_arns, 2
+    )

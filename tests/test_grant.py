@@ -11,11 +11,13 @@ from iampath.rules.grant import (
     put_group_policy,
     put_role_policy,
     put_user_policy,
+    set_default_policy_version,
 )
 from iampath.snapshot import (
     Group,
     InlinePolicy,
     ManagedPolicy,
+    PolicyVersion,
     Role,
     Snapshot,
     User,
@@ -422,3 +424,54 @@ def test_rule1_only_the_holders_of_the_policy_erin_may_rewrite():
         ERIN_ARN, (erin, frank), (developers,), policy_arns=(DEVTOOLS_ARN, OTHER_ARN)
     )
     assert ends(edges) == [(ERIN_ARN, FRANK_ARN, 1)]
+
+
+SET_DEFAULT = "iam:SetDefaultPolicyVersion"
+OLD_ADMIN_VERSION = PolicyVersion(
+    version_id="v1",
+    document={"Version": "2012-10-17", "Statement": [statement("Allow", "*", "*")]},
+)
+
+
+def run_rule2(asker_arn, users, old_versions):
+    snapshot = Snapshot(
+        account_id=ACCOUNT,
+        users=users,
+        managed_policies=(managed(DEVTOOLS_ARN),),
+        inactive_versions_by_arn=old_versions,
+    )
+    account = build_account_permissions(snapshot)
+    return account, set_default_policy_version(account, snapshot, asker_arn)
+
+
+def test_rule2_draws_a_line_to_holders_of_a_policy_with_old_versions():
+    erin = user("erin", statement("Allow", SET_DEFAULT, DEVTOOLS_ARN))
+    frank = user("frank", managed_arns=(DEVTOOLS_ARN,))
+    old_versions = {DEVTOOLS_ARN: (OLD_ADMIN_VERSION,)}
+    account, edges = run_rule2(ERIN_ARN, (erin, frank), old_versions)
+    evidence = (can(account, ERIN_ARN, SET_DEFAULT, DEVTOOLS_ARN),)
+    assert edges == [Edge(ERIN_ARN, FRANK_ARN, 2, evidence)]
+
+
+def test_rule2_finds_nothing_without_the_permission():
+    frank = user("frank", managed_arns=(DEVTOOLS_ARN,))
+    old_versions = {DEVTOOLS_ARN: (OLD_ADMIN_VERSION,)}
+    _, edges = run_rule2(ERIN_ARN, (user("erin"), frank), old_versions)
+    assert edges == []
+
+
+def test_rule2_a_policy_without_old_versions_gives_no_line():
+    # D76: nothing to switch to, even though erin has the permission.
+    erin = user("erin", statement("Allow", SET_DEFAULT, DEVTOOLS_ARN))
+    frank = user("frank", managed_arns=(DEVTOOLS_ARN,))
+    _, edges = run_rule2(ERIN_ARN, (erin, frank), {})
+    assert edges == []
+
+
+def test_rule2_is_not_fooled_by_rule1s_action():
+    # Copy-paste trap: CreatePolicyVersion (rule 1) must not count for rule 2.
+    erin = user("erin", statement("Allow", CREATE_VERSION, DEVTOOLS_ARN))
+    frank = user("frank", managed_arns=(DEVTOOLS_ARN,))
+    old_versions = {DEVTOOLS_ARN: (OLD_ADMIN_VERSION,)}
+    _, edges = run_rule2(ERIN_ARN, (erin, frank), old_versions)
+    assert edges == []
