@@ -1,9 +1,29 @@
-"""Grant rules 1-9: who can give whom more permissions (D27, D64, D69)."""
+"""Grant rules 1-9: who can give whom more permissions (D27, D64, D69).
+
+Rules 3-9 share one shape - one action on each target of one kind - so the
+loop lives once, in _grant_to_each (D72); each rule picks its targets.
+"""
 
 from iampath.account import AccountPermissions, can
 from iampath.edges import Edge
 from iampath.evaluator import Decision
 from iampath.snapshot import Snapshot
+
+
+def _grant_to_each(
+    account: AccountPermissions,
+    asker_arn: str,
+    action: str,
+    target_arns: list[str],
+    rule: int,
+) -> list[Edge]:
+    """D72: the shared shape of rules 3-9 - one action on each target."""
+    edges: list[Edge] = []
+    for target_arn in target_arns:
+        result = can(account, asker_arn, action, target_arn)
+        if result.decision == Decision.ALLOW:
+            edges.append(Edge(asker_arn, target_arn, rule, (result,)))
+    return edges
 
 
 def attach_user_policy(
@@ -13,9 +33,5 @@ def attach_user_policy(
 
     D71: the asker is a target like any other (dave -> dave = self-escalation).
     """
-    edges: list[Edge] = []
-    for user in snapshot.users:
-        result = can(account, asker_arn, "iam:AttachUserPolicy", user.arn)
-        if result.decision == Decision.ALLOW:
-            edges.append(Edge(asker_arn, user.arn, 3, (result,)))
-    return edges
+    user_arns = [user.arn for user in snapshot.users]
+    return _grant_to_each(account, asker_arn, "iam:AttachUserPolicy", user_arns, 3)
