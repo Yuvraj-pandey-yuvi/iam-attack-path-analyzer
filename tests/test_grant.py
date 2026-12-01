@@ -7,11 +7,19 @@ from iampath.rules.grant import (
     attach_group_policy,
     attach_role_policy,
     attach_user_policy,
+    create_policy_version,
     put_group_policy,
     put_role_policy,
     put_user_policy,
 )
-from iampath.snapshot import Group, InlinePolicy, Role, Snapshot, User
+from iampath.snapshot import (
+    Group,
+    InlinePolicy,
+    ManagedPolicy,
+    Role,
+    Snapshot,
+    User,
+)
 
 ACCOUNT = "111122223333"
 ERIN_ARN = f"arn:aws:iam::{ACCOUNT}:user/erin"
@@ -27,7 +35,7 @@ def statement(effect, action, resource, condition=None):
     return result
 
 
-def user(name, *statements, group_names=()):
+def user(name, *statements, group_names=(), managed_arns=()):
     """A user whose one inline policy holds the given statements (if any)."""
     inline = ()
     if statements:
@@ -38,6 +46,7 @@ def user(name, *statements, group_names=()):
         arn=f"arn:aws:iam::{ACCOUNT}:user/{name}",
         inline_policies=inline,
         group_names=group_names,
+        managed_arns=managed_arns,
     )
 
 
@@ -144,7 +153,7 @@ AUDIT_ROLE_ARN = f"arn:aws:iam::{ACCOUNT}:role/AuditRole"
 ATTACH_ROLE = "iam:AttachRolePolicy"
 
 
-def role(name, *statements):
+def role(name, *statements, managed_arns=()):
     """A role whose one inline policy holds the given statements (if any)."""
     inline = ()
     if statements:
@@ -155,6 +164,7 @@ def role(name, *statements):
         arn=f"arn:aws:iam::{ACCOUNT}:role/{name}",
         trust_document={},
         inline_policies=inline,
+        managed_arns=managed_arns,
     )
 
 
@@ -333,3 +343,82 @@ def test_rule9_targets_groups_only_never_users():
     erin = user("erin", statement("Allow", ADD_TO_GROUP, "*"))
     _, edges = run_rule9(ERIN_ARN, erin, user("frank"))
     assert ends(edges) == [(ERIN_ARN, DEVELOPERS_ARN, 9), (ERIN_ARN, ADMINS_ARN, 9)]
+
+
+CREATE_VERSION = "iam:CreatePolicyVersion"
+DEVTOOLS_ARN = f"arn:aws:iam::{ACCOUNT}:policy/DevTools"
+OTHER_ARN = f"arn:aws:iam::{ACCOUNT}:policy/Other"
+UNUSED_ARN = f"arn:aws:iam::{ACCOUNT}:policy/Unused"
+READ_LOGS_DOCUMENT = {
+    "Version": "2012-10-17",
+    "Statement": [statement("Allow", "logs:Get*", "*")],
+}
+
+
+def managed(policy_arn):
+    return ManagedPolicy(arn=policy_arn, default_document=READ_LOGS_DOCUMENT)
+
+
+def run_rule1(asker_arn, users, groups=(), roles=(), policy_arns=(DEVTOOLS_ARN,)):
+    snapshot = Snapshot(
+        account_id=ACCOUNT,
+        users=users,
+        groups=groups,
+        roles=roles,
+        managed_policies=tuple(managed(arn) for arn in policy_arns),
+    )
+    account = build_account_permissions(snapshot)
+    return account, create_policy_version(account, snapshot, asker_arn)
+
+
+def test_rule1_draws_a_line_to_every_holder_of_the_policy():
+    # D75: users, then groups, then roles - all with the same evidence.
+    erin = user("erin", statement("Allow", CREATE_VERSION, DEVTOOLS_ARN))
+    frank = user("frank", managed_arns=(DEVTOOLS_ARN,))
+    developers = Group(
+        name="Developers", arn=DEVELOPERS_ARN, managed_arns=(DEVTOOLS_ARN,)
+    )
+    deploy = role("DeployRole", managed_arns=(DEVTOOLS_ARN,))
+    account, edges = run_rule1(ERIN_ARN, (erin, frank), (developers,), (deploy,))
+    evidence = (can(account, ERIN_ARN, CREATE_VERSION, DEVTOOLS_ARN),)
+    assert edges == [
+        Edge(ERIN_ARN, FRANK_ARN, 1, evidence),
+        Edge(ERIN_ARN, DEVELOPERS_ARN, 1, evidence),
+        Edge(ERIN_ARN, DEPLOY_ROLE_ARN, 1, evidence),
+    ]
+
+
+def test_rule1_finds_nothing_without_the_permission():
+    frank = user("frank", managed_arns=(DEVTOOLS_ARN,))
+    _, edges = run_rule1(ERIN_ARN, (user("erin"), frank))
+    assert edges == []
+
+
+def test_rule1_a_policy_attached_to_nobody_gives_no_line():
+    erin = user("erin", statement("Allow", CREATE_VERSION, UNUSED_ARN))
+    frank = user("frank", managed_arns=(DEVTOOLS_ARN,))
+    _, edges = run_rule1(
+        ERIN_ARN, (erin, frank), policy_arns=(DEVTOOLS_ARN, UNUSED_ARN)
+    )
+    assert edges == []
+
+
+def test_rule1_rewriting_your_own_policy_is_a_grant_to_yourself():
+    # D71: erin holds DevTools and may rewrite it.
+    erin = user(
+        "erin",
+        statement("Allow", CREATE_VERSION, DEVTOOLS_ARN),
+        managed_arns=(DEVTOOLS_ARN,),
+    )
+    _, edges = run_rule1(ERIN_ARN, (erin,))
+    assert ends(edges) == [(ERIN_ARN, ERIN_ARN, 1)]
+
+
+def test_rule1_only_the_holders_of_the_policy_erin_may_rewrite():
+    erin = user("erin", statement("Allow", CREATE_VERSION, DEVTOOLS_ARN))
+    frank = user("frank", managed_arns=(DEVTOOLS_ARN,))
+    developers = Group(name="Developers", arn=DEVELOPERS_ARN, managed_arns=(OTHER_ARN,))
+    _, edges = run_rule1(
+        ERIN_ARN, (erin, frank), (developers,), policy_arns=(DEVTOOLS_ARN, OTHER_ARN)
+    )
+    assert ends(edges) == [(ERIN_ARN, FRANK_ARN, 1)]

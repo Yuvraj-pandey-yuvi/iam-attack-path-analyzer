@@ -14,6 +14,7 @@ from iampath.rules.grant import (
     attach_group_policy,
     attach_role_policy,
     attach_user_policy,
+    create_policy_version,
     put_group_policy,
     put_role_policy,
     put_user_policy,
@@ -50,6 +51,7 @@ Rule = Callable[[AccountPermissions, Snapshot, str], list[Edge]]
 # D62: rule number -> rule function, for BUILT rules only.
 # The set of built rules is RULES.keys(); each new rule adds one line here.
 RULES: dict[int, Rule] = {
+    1: create_policy_version,
     3: attach_user_policy,
     4: attach_group_policy,
     5: attach_role_policy,

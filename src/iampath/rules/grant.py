@@ -2,6 +2,8 @@
 
 Rules 3-9 share one shape - one action on each target of one kind - so the
 loop lives once, in _grant_to_each (D72); each rule picks its targets.
+Rules 1-2 ask about a managed policy and draw a line to every user, group
+and role holding it, via _grant_through_policies (D75).
 """
 
 from iampath.account import AccountPermissions, can
@@ -87,3 +89,42 @@ def add_user_to_group(
     """
     group_arns = [group.arn for group in snapshot.groups]
     return _grant_to_each(account, asker_arn, "iam:AddUserToGroup", group_arns, 9)
+
+
+def _holders_of(snapshot: Snapshot, policy_arn: str) -> list[str]:
+    """ARNs of every user, group and role the managed policy is attached to."""
+    holders = [user.arn for user in snapshot.users if policy_arn in user.managed_arns]
+    holders += [g.arn for g in snapshot.groups if policy_arn in g.managed_arns]
+    holders += [role.arn for role in snapshot.roles if policy_arn in role.managed_arns]
+    return holders
+
+
+def _grant_through_policies(
+    account: AccountPermissions,
+    snapshot: Snapshot,
+    asker_arn: str,
+    action: str,
+    policy_arns: list[str],
+    rule: int,
+) -> list[Edge]:
+    """D75: rules 1-2 - one action on each policy, a line to each holder."""
+    edges: list[Edge] = []
+    for policy_arn in policy_arns:
+        result = can(account, asker_arn, action, policy_arn)
+        if result.decision == Decision.ALLOW:
+            for holder_arn in _holders_of(snapshot, policy_arn):
+                edges.append(Edge(asker_arn, holder_arn, rule, (result,)))
+    return edges
+
+
+def create_policy_version(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 1: iam:CreatePolicyVersion on a managed policy -> line to each holder.
+
+    A new default version can say anything, so every holder can be empowered.
+    """
+    policy_arns = [policy.arn for policy in snapshot.managed_policies]
+    return _grant_through_policies(
+        account, snapshot, asker_arn, "iam:CreatePolicyVersion", policy_arns, 1
+    )
