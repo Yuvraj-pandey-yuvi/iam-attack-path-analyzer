@@ -51,3 +51,11 @@ def attach_role_policy(
     """Rule 5: iam:AttachRolePolicy on a role -> grant line to that role."""
     role_arns = [role.arn for role in snapshot.roles]
     return _grant_to_each(account, asker_arn, "iam:AttachRolePolicy", role_arns, 5)
+
+
+def put_user_policy(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 6: iam:PutUserPolicy on a user -> grant line to that user."""
+    user_arns = [user.arn for user in snapshot.users]
+    return _grant_to_each(account, asker_arn, "iam:PutUserPolicy", user_arns, 6)
