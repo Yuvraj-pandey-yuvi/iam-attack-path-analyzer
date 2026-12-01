@@ -7,6 +7,7 @@ from iampath.rules.grant import (
     attach_role_policy,
     attach_user_policy,
     put_group_policy,
+    put_role_policy,
     put_user_policy,
 )
 from iampath.snapshot import Group, InlinePolicy, Role, Snapshot, User
@@ -258,3 +259,42 @@ def test_rule7_targets_groups_only_never_users():
     erin = user("erin", statement("Allow", PUT_GROUP, "*"))
     _, edges = run_rule7(ERIN_ARN, erin, user("frank"))
     assert ends(edges) == [(ERIN_ARN, DEVELOPERS_ARN, 7), (ERIN_ARN, ADMINS_ARN, 7)]
+
+
+PUT_ROLE = "iam:PutRolePolicy"
+
+
+def run_rule8(asker_arn, users, roles):
+    snapshot = Snapshot(account_id=ACCOUNT, users=users, roles=roles)
+    account = build_account_permissions(snapshot)
+    return account, put_role_policy(account, snapshot, asker_arn)
+
+
+def test_rule8_grants_only_to_the_role_the_policy_names():
+    erin = user("erin", statement("Allow", PUT_ROLE, DEPLOY_ROLE_ARN))
+    roles = (role("DeployRole"), role("AuditRole"))
+    account, edges = run_rule8(ERIN_ARN, (erin,), roles)
+    evidence = (can(account, ERIN_ARN, PUT_ROLE, DEPLOY_ROLE_ARN),)
+    assert edges == [Edge(ERIN_ARN, DEPLOY_ROLE_ARN, 8, evidence)]
+
+
+def test_rule8_finds_nothing_without_the_permission():
+    _, edges = run_rule8(ERIN_ARN, (user("erin"),), (role("DeployRole"),))
+    assert edges == []
+
+
+def test_rule8_is_not_fooled_by_rule5s_action():
+    # Copy-paste trap: AttachRolePolicy (rule 5) must not count for rule 8.
+    erin = user("erin", statement("Allow", ATTACH_ROLE, DEPLOY_ROLE_ARN))
+    _, edges = run_rule8(ERIN_ARN, (erin,), (role("DeployRole"),))
+    assert edges == []
+
+
+def test_rule8_targets_roles_only_never_users():
+    erin = user("erin", statement("Allow", PUT_ROLE, "*"))
+    roles = (role("DeployRole"), role("AuditRole"))
+    _, edges = run_rule8(ERIN_ARN, (erin,), roles)
+    assert ends(edges) == [
+        (ERIN_ARN, DEPLOY_ROLE_ARN, 8),
+        (ERIN_ARN, AUDIT_ROLE_ARN, 8),
+    ]

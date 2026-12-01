@@ -67,3 +67,11 @@ def put_group_policy(
     """Rule 7: iam:PutGroupPolicy on a group -> grant line to that group."""
     group_arns = [group.arn for group in snapshot.groups]
     return _grant_to_each(account, asker_arn, "iam:PutGroupPolicy", group_arns, 7)
+
+
+def put_role_policy(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 8: iam:PutRolePolicy on a role -> grant line to that role."""
+    role_arns = [role.arn for role in snapshot.roles]
+    return _grant_to_each(account, asker_arn, "iam:PutRolePolicy", role_arns, 8)

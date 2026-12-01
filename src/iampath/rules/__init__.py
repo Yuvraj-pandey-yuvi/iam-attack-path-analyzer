@@ -14,6 +14,7 @@ from iampath.rules.grant import (
     attach_role_policy,
     attach_user_policy,
     put_group_policy,
+    put_role_policy,
     put_user_policy,
 )
 from iampath.snapshot import Snapshot
@@ -53,6 +54,7 @@ RULES: dict[int, Rule] = {
     5: attach_role_policy,
     6: put_user_policy,
     7: put_group_policy,
+    8: put_role_policy,
 }
 
 
