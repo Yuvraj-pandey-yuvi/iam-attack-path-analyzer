@@ -1,0 +1,9 @@
+{
+  "rules": [8],
+  "edges": [
+    {"from": "role/DeployRole", "to": "role/DeployRole", "kind": "grant", "rule": 8}
+  ],
+  "admins": ["role/DeployRole"],
+  "shortest_paths": {},
+  "can_reach": {}
+}
