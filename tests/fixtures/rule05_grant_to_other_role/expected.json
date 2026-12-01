@@ -1,0 +1,9 @@
+{
+  "rules": [5],
+  "edges": [
+    {"from": "user/erin", "to": "role/DeployRole", "kind": "grant", "rule": 5}
+  ],
+  "admins": [],
+  "shortest_paths": {},
+  "can_reach": {}
+}

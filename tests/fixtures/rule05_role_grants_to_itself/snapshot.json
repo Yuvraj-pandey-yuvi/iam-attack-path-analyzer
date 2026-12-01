@@ -1,0 +1,53 @@
+{
+  "account_id": "111122223333",
+  "users": [
+    {
+      "name": "erin",
+      "arn": "arn:aws:iam::111122223333:user/erin",
+      "inline_policies": [],
+      "managed_arns": [],
+      "group_names": [],
+      "access_key_count": null,
+      "has_console_password": null
+    }
+  ],
+  "groups": [],
+  "roles": [
+    {
+      "name": "DeployRole",
+      "arn": "arn:aws:iam::111122223333:role/DeployRole",
+      "trust_document": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Effect": "Allow",
+            "Principal": {
+              "Service": "ec2.amazonaws.com"
+            },
+            "Action": "sts:AssumeRole"
+          }
+        ]
+      },
+      "inline_policies": [
+        {
+          "name": "attach-to-self",
+          "document": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": "iam:AttachRolePolicy",
+                "Resource": "arn:aws:iam::111122223333:role/DeployRole"
+              }
+            ]
+          }
+        }
+      ],
+      "managed_arns": []
+    }
+  ],
+  "managed_policies": [],
+  "instance_profiles": [],
+  "lambda_functions": [],
+  "ec2_instances": []
+}
