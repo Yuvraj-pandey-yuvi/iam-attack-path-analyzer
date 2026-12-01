@@ -1,0 +1,9 @@
+{
+  "rules": [9],
+  "edges": [
+    {"from": "user/erin", "to": "group/LogReaders", "kind": "grant", "rule": 9}
+  ],
+  "admins": [],
+  "shortest_paths": {},
+  "can_reach": {}
+}
