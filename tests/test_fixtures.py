@@ -2,14 +2,17 @@
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
 
 from iampath.account import AccountPermissions, build_account_permissions
-from iampath.rules import RULE_KINDS
-from iampath.snapshot import Snapshot, load_snapshot
+from iampath.edges import Edge
+from iampath.labels import build_label_by_arn
+from iampath.rules import RULE_KINDS, RULES, Rule, find_edges
+from iampath.snapshot import Snapshot, User, load_snapshot
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 REQUIRED_FILES = ("snapshot.json", "expected.json")
@@ -300,7 +303,6 @@ SECTIONS = (
     "can_reach",
 )
 NOT_BUILT_YET = {
-    "edges": "rules not built yet (steps 4-7)",
     "admins": "admin marking not built yet (step 9)",
     "shortest_paths": "path search not built yet (step 10)",
     "can_reach": "path search not built yet (step 10)",
@@ -342,6 +344,39 @@ def read_permissions(snapshot: Snapshot, label: str) -> AccountPermissions:
     return account
 
 
+def describe_edges(edges: frozenset[ExpectedEdge]) -> str:
+    return ", ".join(sorted(describe_edge(edge) for edge in edges)) or "(none)"
+
+
+def check_edges(
+    name: str,
+    expected: ExpectedResults,
+    snapshot: Snapshot,
+    account: AccountPermissions,
+    rules: Mapping[int, Rule],
+) -> None:
+    unbuilt = sorted(expected.rules - rules.keys())
+    if unbuilt:
+        pytest.skip("rules not built yet: " + ", ".join(map(str, unbuilt)))
+    label_by_arn = build_label_by_arn(snapshot)
+    found = frozenset(
+        ExpectedEdge(
+            source=label_by_arn[edge.source],
+            target=label_by_arn[edge.target],
+            kind=RULE_KINDS[edge.rule],
+            rule=edge.rule,
+        )
+        for edge in find_edges(account, snapshot, rules)
+        if edge.rule in expected.rules
+    )
+    if found != expected.edges:
+        raise AssertionError(
+            f"{name}: edges differ from the answer key; "
+            f"missing: {describe_edges(expected.edges - found)}; "
+            f"unexpected: {describe_edges(found - expected.edges)}"
+        )
+
+
 def check_section(found: FoundFixture, section: str) -> None:
     if found.problems:
         raise ValueError(f"{found.name}: " + "; ".join(found.problems))
@@ -351,7 +386,7 @@ def check_section(found: FoundFixture, section: str) -> None:
         read_expected(expected_path)
         return
     try:
-        read_expected(expected_path)
+        expected = read_expected(expected_path)
     except ValueError:
         pytest.skip("answer key invalid: see structure row")
     if section == "snapshot":
@@ -366,9 +401,12 @@ def check_section(found: FoundFixture, section: str) -> None:
         read_permissions(snapshot, permissions_label)
         return
     try:
-        read_permissions(snapshot, permissions_label)
+        account = read_permissions(snapshot, permissions_label)
     except ValueError:
         pytest.skip("permissions invalid: see permissions row")
+    if section == "edges":
+        check_edges(found.name, expected, snapshot, account, RULES)
+        return
     pytest.skip(NOT_BUILT_YET[section])
 
 
@@ -1026,7 +1064,7 @@ def test_check_section_permissions_fails_a_duplicate_arn(tmp_path):
         check_section(found, "permissions")
 
 
-@pytest.mark.parametrize("section", sorted(NOT_BUILT_YET))
+@pytest.mark.parametrize("section", SECTIONS[SECTIONS.index("permissions") + 1 :])
 def test_check_section_skips_later_rows_after_broken_principals(tmp_path, section):
     found = make_case(tmp_path, VALID_TEXT, BROKEN_PRINCIPALS)
     with pytest.raises(pytest.skip.Exception, match="permissions invalid"):
@@ -1037,3 +1075,96 @@ def test_check_section_skips_later_rows_after_a_duplicate_arn(tmp_path):
     found = make_case(tmp_path, VALID_TEXT, DUPLICATE_ARN)
     with pytest.raises(pytest.skip.Exception, match="permissions invalid"):
         check_section(found, "edges")
+
+
+def test_check_section_edges_row_skips_rules_not_built_yet(tmp_path):
+    # VALID_TEXT names rule 14; the real RULES doesn't have it yet.
+    found = make_case(tmp_path, VALID_TEXT, MINIMAL_SNAPSHOT)
+    message = "rules not built yet: 14"
+    with pytest.raises(pytest.skip.Exception, match=f"^{re.escape(message)}$"):
+        check_section(found, "edges")
+
+
+EDGES_ACCOUNT = "111122223333"
+ERIN_ARN = f"arn:aws:iam::{EDGES_ACCOUNT}:user/erin"
+FRANK_ARN = f"arn:aws:iam::{EDGES_ACCOUNT}:user/frank"
+GHOST_ARN = f"arn:aws:iam::{EDGES_ACCOUNT}:user/ghost"
+ERIN_AND_FRANK = Snapshot(
+    account_id=EDGES_ACCOUNT,
+    users=(User(name="erin", arn=ERIN_ARN), User(name="frank", arn=FRANK_ARN)),
+)
+ERIN_AND_FRANK_ACCOUNT = build_account_permissions(ERIN_AND_FRANK)
+ERIN_TO_FRANK = ExpectedResults(
+    rules=frozenset({3}),
+    edges=frozenset({ExpectedEdge("user/erin", "user/frank", "grant", 3)}),
+    admins=frozenset(),
+    shortest_paths={},
+    can_reach={},
+)
+
+
+def rule_finding(*edges):
+    """A fake rule that returns the given edges belonging to whoever asks."""
+
+    def rule(account, snapshot, asker_arn):
+        return [edge for edge in edges if edge.source == asker_arn]
+
+    return rule
+
+
+def run_check_edges(expected, rules):
+    check_edges("case", expected, ERIN_AND_FRANK, ERIN_AND_FRANK_ACCOUNT, rules)
+
+
+def test_check_edges_skips_naming_every_unbuilt_rule_in_number_order():
+    expected = replace(ERIN_TO_FRANK, rules=frozenset({3, 5, 14}))
+    message = "rules not built yet: 5, 14"
+    with pytest.raises(pytest.skip.Exception, match=f"^{re.escape(message)}$"):
+        run_check_edges(expected, {3: rule_finding()})
+
+
+def test_check_edges_passes_when_the_rules_find_exactly_the_answer_key():
+    rules = {3: rule_finding(Edge(ERIN_ARN, FRANK_ARN, 3, ()))}
+    run_check_edges(ERIN_TO_FRANK, rules)
+
+
+def test_check_edges_lists_missing_and_unexpected_edges():
+    rules = {3: rule_finding(Edge(ERIN_ARN, ERIN_ARN, 3, ()))}
+    message = (
+        "case: edges differ from the answer key; "
+        "missing: user/erin -> user/frank (rule 3); "
+        "unexpected: user/erin -> user/erin (rule 3)"
+    )
+    with pytest.raises(AssertionError, match=f"^{re.escape(message)}$"):
+        run_check_edges(ERIN_TO_FRANK, rules)
+
+
+def test_check_edges_says_none_when_nothing_is_unexpected():
+    message = (
+        "case: edges differ from the answer key; "
+        "missing: user/erin -> user/frank (rule 3); "
+        "unexpected: (none)"
+    )
+    with pytest.raises(AssertionError, match=f"^{re.escape(message)}$"):
+        run_check_edges(ERIN_TO_FRANK, {3: rule_finding()})
+
+
+def test_check_edges_ignores_rules_the_fixture_does_not_name():
+    # D35: rule 9 is built and finds an edge, but this fixture is about rule 3.
+    rules = {
+        3: rule_finding(Edge(ERIN_ARN, FRANK_ARN, 3, ())),
+        9: rule_finding(Edge(ERIN_ARN, FRANK_ARN, 9, ())),
+    }
+    run_check_edges(ERIN_TO_FRANK, rules)
+
+
+def test_check_edges_raises_key_error_for_an_arn_not_in_the_snapshot():
+    # D65: a rule inventing a target is our bug - loud, never a skip.
+    rules = {3: rule_finding(Edge(ERIN_ARN, GHOST_ARN, 3, ()))}
+    with pytest.raises(KeyError, match=re.escape(GHOST_ARN)):
+        run_check_edges(ERIN_TO_FRANK, rules)
+
+
+def test_check_edges_passes_a_negative_answer_key_when_nothing_is_found():
+    expected = replace(ERIN_TO_FRANK, edges=frozenset())
+    run_check_edges(expected, {3: rule_finding()})
