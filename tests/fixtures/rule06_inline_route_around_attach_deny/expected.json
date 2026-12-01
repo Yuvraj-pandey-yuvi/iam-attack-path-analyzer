@@ -1,0 +1,7 @@
+{
+  "rules": [6],
+  "edges": [{"from": "user/erin", "to": "user/erin", "kind": "grant", "rule": 6}],
+  "admins": ["user/erin"],
+  "shortest_paths": {},
+  "can_reach": {}
+}
