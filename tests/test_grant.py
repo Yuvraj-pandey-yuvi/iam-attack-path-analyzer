@@ -2,8 +2,12 @@
 
 from iampath.account import build_account_permissions, can
 from iampath.edges import Edge
-from iampath.rules.grant import attach_group_policy, attach_user_policy
-from iampath.snapshot import Group, InlinePolicy, Snapshot, User
+from iampath.rules.grant import (
+    attach_group_policy,
+    attach_role_policy,
+    attach_user_policy,
+)
+from iampath.snapshot import Group, InlinePolicy, Role, Snapshot, User
 
 ACCOUNT = "111122223333"
 ERIN_ARN = f"arn:aws:iam::{ACCOUNT}:user/erin"
@@ -129,3 +133,58 @@ def test_rule4_targets_groups_only_never_users():
     erin = user("erin", statement("Allow", ATTACH_GROUP, "*"))
     _, edges = run_rule4(ERIN_ARN, erin, user("frank"))
     assert ends(edges) == [(ERIN_ARN, DEVELOPERS_ARN, 4), (ERIN_ARN, ADMINS_ARN, 4)]
+
+
+DEPLOY_ROLE_ARN = f"arn:aws:iam::{ACCOUNT}:role/DeployRole"
+AUDIT_ROLE_ARN = f"arn:aws:iam::{ACCOUNT}:role/AuditRole"
+ATTACH_ROLE = "iam:AttachRolePolicy"
+
+
+def role(name, *statements):
+    """A role whose one inline policy holds the given statements (if any)."""
+    inline = ()
+    if statements:
+        document = {"Version": "2012-10-17", "Statement": list(statements)}
+        inline = (InlinePolicy(name="test", document=document),)
+    return Role(
+        name=name,
+        arn=f"arn:aws:iam::{ACCOUNT}:role/{name}",
+        trust_document={},
+        inline_policies=inline,
+    )
+
+
+def run_rule5(asker_arn, users, roles):
+    snapshot = Snapshot(account_id=ACCOUNT, users=users, roles=roles)
+    account = build_account_permissions(snapshot)
+    return account, attach_role_policy(account, snapshot, asker_arn)
+
+
+def test_rule5_grants_only_to_the_role_the_policy_names():
+    erin = user("erin", statement("Allow", ATTACH_ROLE, DEPLOY_ROLE_ARN))
+    roles = (role("DeployRole"), role("AuditRole"))
+    account, edges = run_rule5(ERIN_ARN, (erin,), roles)
+    evidence = (can(account, ERIN_ARN, ATTACH_ROLE, DEPLOY_ROLE_ARN),)
+    assert edges == [Edge(ERIN_ARN, DEPLOY_ROLE_ARN, 5, evidence)]
+
+
+def test_rule5_finds_nothing_without_the_permission():
+    _, edges = run_rule5(ERIN_ARN, (user("erin"),), (role("DeployRole"),))
+    assert edges == []
+
+
+def test_rule5_targets_roles_only_never_users():
+    erin = user("erin", statement("Allow", ATTACH_ROLE, "*"))
+    roles = (role("DeployRole"), role("AuditRole"))
+    _, edges = run_rule5(ERIN_ARN, (erin,), roles)
+    assert ends(edges) == [
+        (ERIN_ARN, DEPLOY_ROLE_ARN, 5),
+        (ERIN_ARN, AUDIT_ROLE_ARN, 5),
+    ]
+
+
+def test_rule5_a_role_can_be_the_asker_and_grant_to_itself():
+    # D71 for roles: DeployRole may attach policies to itself.
+    deploy = role("DeployRole", statement("Allow", ATTACH_ROLE, DEPLOY_ROLE_ARN))
+    _, edges = run_rule5(DEPLOY_ROLE_ARN, (user("erin"),), (deploy,))
+    assert ends(edges) == [(DEPLOY_ROLE_ARN, DEPLOY_ROLE_ARN, 5)]

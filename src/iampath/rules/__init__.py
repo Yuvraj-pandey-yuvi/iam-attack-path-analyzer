@@ -9,7 +9,11 @@ from collections.abc import Callable, Mapping
 
 from iampath.account import AccountPermissions
 from iampath.edges import Edge
-from iampath.rules.grant import attach_group_policy, attach_user_policy
+from iampath.rules.grant import (
+    attach_group_policy,
+    attach_role_policy,
+    attach_user_policy,
+)
 from iampath.snapshot import Snapshot
 
 RULE_KINDS = {
@@ -44,6 +48,7 @@ Rule = Callable[[AccountPermissions, Snapshot, str], list[Edge]]
 RULES: dict[int, Rule] = {
     3: attach_user_policy,
     4: attach_group_policy,
+    5: attach_role_policy,
 }
 
 
