@@ -1,10 +1,16 @@
 """Trust policies (Phase 2 step 5, D77-D79)."""
 
 import dataclasses
+import re
 
 import pytest
 
-from iampath.trust import PrincipalKind, TrustedPrincipal, classify_aws_principal
+from iampath.trust import (
+    PrincipalKind,
+    TrustedPrincipal,
+    classify_aws_principal,
+    read_principal,
+)
 
 ACCOUNT_ID = "111122223333"
 
@@ -85,3 +91,108 @@ def test_trusted_principal_cannot_be_changed():
     principal = TrustedPrincipal(PrincipalKind.EVERYONE, "*")
     with pytest.raises(dataclasses.FrozenInstanceError):
         principal.kind = PrincipalKind.OTHER  # type: ignore[misc]
+
+
+ERIN = "arn:aws:iam::111122223333:user/erin"
+EC2 = "ec2.amazonaws.com"
+LAMBDA = "lambda.amazonaws.com"
+SAML = "arn:aws:iam::111122223333:saml-provider/Corp"
+CANONICAL = "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be"
+
+EVERYONE = TrustedPrincipal(PrincipalKind.EVERYONE, "*")
+ERIN_BY_NAME = TrustedPrincipal(PrincipalKind.PRINCIPAL, ERIN)
+
+READ_CASES = [
+    pytest.param("*", (EVERYONE,), id="1-bare-star"),
+    pytest.param({"AWS": ERIN}, (ERIN_BY_NAME,), id="2-one-aws-string"),
+    pytest.param(
+        {"AWS": [ERIN, ACCOUNT_ID]},
+        (ERIN_BY_NAME, TrustedPrincipal(PrincipalKind.ACCOUNT, ACCOUNT_ID)),
+        id="3-aws-list",
+    ),
+    pytest.param(
+        {"Service": EC2},
+        (TrustedPrincipal(PrincipalKind.SERVICE, EC2),),
+        id="4-one-service",
+    ),
+    pytest.param(
+        {"Service": [EC2, LAMBDA]},
+        (
+            TrustedPrincipal(PrincipalKind.SERVICE, EC2),
+            TrustedPrincipal(PrincipalKind.SERVICE, LAMBDA),
+        ),
+        id="5-service-list",
+    ),
+    pytest.param(
+        {"Service": LAMBDA, "AWS": ERIN},
+        (ERIN_BY_NAME, TrustedPrincipal(PrincipalKind.SERVICE, LAMBDA)),
+        id="6-fixed-key-order-not-file-order",
+    ),
+    pytest.param(
+        {"Federated": SAML},
+        (TrustedPrincipal(PrincipalKind.OTHER, SAML),),
+        id="7-federated-is-other",
+    ),
+    pytest.param(
+        {"CanonicalUser": CANONICAL},
+        (TrustedPrincipal(PrincipalKind.OTHER, CANONICAL),),
+        id="8-canonical-user-is-other",
+    ),
+    pytest.param({"AWS": "*"}, (EVERYONE,), id="9-star-under-aws"),
+]
+
+
+@pytest.mark.parametrize(("raw", "expected"), READ_CASES)
+def test_read_principal(raw, expected):
+    assert read_principal(raw, ACCOUNT_ID) == expected
+
+
+BROKEN_PRINCIPALS = [
+    pytest.param(
+        ERIN,
+        'Principal must be "*" or a non-empty object, got "' + ERIN + '"',
+        id="10-bare-string-not-star",
+    ),
+    pytest.param(
+        ["*"],
+        'Principal must be "*" or a non-empty object, got ["*"]',
+        id="11-list-holding-star",
+    ),
+    pytest.param(
+        {}, 'Principal must be "*" or a non-empty object, got {}', id="12-empty"
+    ),
+    pytest.param(
+        {"Aws": ERIN}, 'Principal: unknown key(s) ["Aws"]', id="13-unknown-key"
+    ),
+    pytest.param(
+        {"AWS": 123},
+        'Principal "AWS": must be a string or a non-empty list, got 123',
+        id="14-number",
+    ),
+    pytest.param(
+        {"AWS": []},
+        'Principal "AWS": must be a string or a non-empty list, got []',
+        id="15-empty-list",
+    ),
+    pytest.param(
+        {"AWS": [ERIN, 7]},
+        'Principal "AWS": every entry must be a non-empty string, got 7',
+        id="16-number-in-list",
+    ),
+    pytest.param(
+        {"AWS": ""},
+        'Principal "AWS": every entry must be a non-empty string, got ""',
+        id="17-empty-string",
+    ),
+    pytest.param(
+        None,
+        'Principal must be "*" or a non-empty object, got null',
+        id="18-null",
+    ),
+]
+
+
+@pytest.mark.parametrize(("raw", "message"), BROKEN_PRINCIPALS)
+def test_read_principal_rejects_broken_shapes(raw, message):
+    with pytest.raises(ValueError, match="^" + re.escape(message) + "$"):
+        read_principal(raw, ACCOUNT_ID)

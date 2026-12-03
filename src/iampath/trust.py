@@ -8,8 +8,10 @@ read, then matched by kind - a Principal is not an ARN pattern.
 D79: this module reads trust policies only; evaluator.py never imports it.
 """
 
+import json
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
 
 class PrincipalKind(StrEnum):
@@ -48,3 +50,55 @@ def classify_aws_principal(value: str, account_id: str) -> TrustedPrincipal:
             return TrustedPrincipal(PrincipalKind.ACCOUNT, account_id)
         return TrustedPrincipal(PrincipalKind.PRINCIPAL, value)
     return TrustedPrincipal(PrincipalKind.OTHER, value)
+
+
+PRINCIPAL_KEYS = ("AWS", "Service", "Federated", "CanonicalUser")
+
+
+def _principal_strings(value: Any, key: str) -> tuple[str, ...]:
+    """The strings under one Principal key: one string or a non-empty list (D80)."""
+    if isinstance(value, str):
+        values = [value]
+    elif isinstance(value, list) and value:
+        values = value
+    else:
+        raise ValueError(
+            f'Principal "{key}": must be a string or a non-empty list, '
+            f"got {json.dumps(value)}"
+        )
+    for item in values:
+        if not isinstance(item, str) or not item:
+            raise ValueError(
+                f'Principal "{key}": every entry must be a non-empty string, '
+                f"got {json.dumps(item)}"
+            )
+    return tuple(values)
+
+
+def read_principal(raw: Any, account_id: str) -> tuple[TrustedPrincipal, ...]:
+    """Sort every entry of a trust statement's Principal into its kind (D78).
+
+    D80: a shape AWS would reject raises ValueError; the caller adds which
+    role it was reading. Keys are read in PRINCIPAL_KEYS order, not file order.
+    """
+    if raw == "*":
+        return (TrustedPrincipal(PrincipalKind.EVERYONE, "*"),)
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(
+            f'Principal must be "*" or a non-empty object, got {json.dumps(raw)}'
+        )
+    unknown = sorted(set(raw) - set(PRINCIPAL_KEYS))
+    if unknown:
+        raise ValueError(f"Principal: unknown key(s) {json.dumps(unknown)}")
+    found = []
+    for key in PRINCIPAL_KEYS:
+        if key not in raw:
+            continue
+        for value in _principal_strings(raw[key], key):
+            if key == "AWS":
+                found.append(classify_aws_principal(value, account_id))
+            elif key == "Service":
+                found.append(TrustedPrincipal(PrincipalKind.SERVICE, value))
+            else:
+                found.append(TrustedPrincipal(PrincipalKind.OTHER, value))
+    return tuple(found)
