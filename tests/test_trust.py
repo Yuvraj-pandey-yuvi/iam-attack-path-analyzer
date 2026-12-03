@@ -559,7 +559,7 @@ def test_read_trust_document(document, expected):
 BROKEN_TRUST_DOCUMENTS = [
     pytest.param(
         [RAW_ALLOW_ERIN],
-        "trust policy must be an object, got " + json.dumps([RAW_ALLOW_ERIN]),
+        "trust policy: must be an object, got " + json.dumps([RAW_ALLOW_ERIN]),
         id="4-not-an-object",
     ),
     pytest.param(
@@ -569,22 +569,22 @@ BROKEN_TRUST_DOCUMENTS = [
     ),
     pytest.param(
         {"Version": "2012-10-17"},
-        "trust policy needs a Statement",
+        "trust policy: needs a Statement",
         id="6-no-statement",
     ),
     pytest.param(
         {"Statement": []},
-        "Statement must be an object or a non-empty list, got []",
+        "trust policy: Statement must be an object or a non-empty list, got []",
         id="7-empty-list",
     ),
     pytest.param(
         {"Statement": "Allow"},
-        'Statement must be an object or a non-empty list, got "Allow"',
+        'trust policy: Statement must be an object or a non-empty list, got "Allow"',
         id="8-string",
     ),
     pytest.param(
         {"Statement": [RAW_ALLOW_ERIN, RAW_TYPO]},
-        'Statement[1]: Principal: unknown key(s) ["Aws"]',
+        'trust policy: Statement[1]: Principal: unknown key(s) ["Aws"]',
         id="9-position-of-broken-statement",
     ),
 ]

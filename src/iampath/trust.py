@@ -278,16 +278,29 @@ TRUST_DOCUMENT_KEYS = frozenset({"Version", "Id", "Statement"})
 def read_trust_document(document: Any, account_id: str) -> tuple[TrustStatement, ...]:
     """A role's whole trust policy -> its statements, in order (D80).
 
+    Every error starts "trust policy: " (the caller adds the role, D24).
+    """
+    try:
+        return _read_trust_statements(document, account_id)
+    except ValueError as error:
+        raise ValueError(f"trust policy: {error}") from error
+
+
+def _read_trust_statements(
+    document: Any, account_id: str
+) -> tuple[TrustStatement, ...]:
+    """The statements of a trust policy; messages without the prefix.
+
     "Statement" may be one object or a non-empty list. A broken statement's
     error names its position: "Statement[1]: ...".
     """
     if not isinstance(document, dict):
-        raise ValueError(f"trust policy must be an object, got {json.dumps(document)}")
+        raise ValueError(f"must be an object, got {json.dumps(document)}")
     unknown = sorted(set(document) - TRUST_DOCUMENT_KEYS)
     if unknown:
-        raise ValueError(f"trust policy: unknown key(s) {json.dumps(unknown)}")
+        raise ValueError(f"unknown key(s) {json.dumps(unknown)}")
     if "Statement" not in document:
-        raise ValueError("trust policy needs a Statement")
+        raise ValueError("needs a Statement")
     raw_statements = document["Statement"]
     if isinstance(raw_statements, dict):
         raw_statements = [raw_statements]
@@ -324,7 +337,7 @@ def build_role_trust(snapshot: Snapshot) -> RoleTrust:
                 role.trust_document, snapshot.account_id
             )
         except ValueError as error:
-            could_not_read[role.arn] = f"role/{role.name}: trust policy: {error}"
+            could_not_read[role.arn] = f"role/{role.name}: {error}"
     return RoleTrust(
         statements_by_role_arn=statements_by_role_arn, could_not_read=could_not_read
     )

@@ -13,6 +13,7 @@ from iampath.edges import Edge
 from iampath.labels import build_label_by_arn
 from iampath.rules import RULE_KINDS, RULES, Rule, find_edges
 from iampath.snapshot import Snapshot, User, load_snapshot
+from iampath.trust import build_role_trust
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 REQUIRED_FILES = ("snapshot.json", "expected.json")
@@ -338,9 +339,18 @@ def read_permissions(snapshot: Snapshot, label: str) -> AccountPermissions:
         account = build_account_permissions(snapshot)
     except ValueError as error:
         raise ValueError(f"{label}: {error}") from error
+    trust_by_role = build_role_trust(snapshot)
+    problems = []
     if account.could_not_analyse:
-        problems = "; ".join(account.could_not_analyse.values())
-        raise ValueError(f"{label}: could not analyse: {problems}")
+        problems.append(
+            "could not analyse: " + "; ".join(account.could_not_analyse.values())
+        )
+    if trust_by_role.could_not_read:
+        problems.append(
+            "could not read trust: " + "; ".join(trust_by_role.could_not_read.values())
+        )
+    if problems:
+        raise ValueError(f"{label}: " + "; ".join(problems))
     return account
 
 
@@ -1017,7 +1027,13 @@ BROKEN_PRINCIPALS = json.dumps(
             {
                 "name": "Deploy",
                 "arn": "arn:aws:iam::111122223333:role/Deploy",
-                "trust_document": {},
+                "trust_document": {
+                    "Statement": {
+                        "Effect": "Allow",
+                        "Principal": {"Service": "ec2.amazonaws.com"},
+                        "Action": "sts:AssumeRole",
+                    }
+                },
                 "managed_arns": ["arn:aws:iam::111122223333:policy/Gone"],
             }
         ],
@@ -1168,3 +1184,72 @@ def test_check_edges_raises_key_error_for_an_arn_not_in_the_snapshot():
 def test_check_edges_passes_a_negative_answer_key_when_nothing_is_found():
     expected = replace(ERIN_TO_FRANK, edges=frozenset())
     run_check_edges(expected, {3: rule_finding()})
+
+
+BROKEN_TRUST = json.dumps(
+    {
+        "account_id": "111122223333",
+        "users": [{"name": "erin", "arn": "arn:aws:iam::111122223333:user/erin"}],
+        "roles": [
+            {
+                "name": "Deploy",
+                "arn": "arn:aws:iam::111122223333:role/Deploy",
+                "trust_document": {
+                    "Statement": {
+                        "Effect": "Allow",
+                        "Principal": {"Aws": "arn:aws:iam::111122223333:user/erin"},
+                        "Action": "sts:AssumeRole",
+                    }
+                },
+            }
+        ],
+    }
+)
+BOTH_BROKEN = json.dumps(
+    {
+        "account_id": "111122223333",
+        "users": [
+            {
+                "name": "erin",
+                "arn": "arn:aws:iam::111122223333:user/erin",
+                "group_names": ["Develpers"],
+            }
+        ],
+        "roles": [
+            {
+                "name": "Deploy",
+                "arn": "arn:aws:iam::111122223333:role/Deploy",
+                "trust_document": {},
+            }
+        ],
+    }
+)
+
+
+def test_check_section_permissions_fails_a_broken_trust_policy(tmp_path):
+    # D84: the role's own permissions are fine; only its door sign is broken.
+    found = make_case(tmp_path, VALID_TEXT, BROKEN_TRUST)
+    message = (
+        "case/snapshot.json: could not read trust: role/Deploy: trust policy: "
+        'Statement[0]: Principal: unknown key(s) ["Aws"]'
+    )
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        check_section(found, "permissions")
+
+
+@pytest.mark.parametrize("section", SECTIONS[SECTIONS.index("permissions") + 1 :])
+def test_check_section_skips_later_rows_after_a_broken_trust_policy(tmp_path, section):
+    found = make_case(tmp_path, VALID_TEXT, BROKEN_TRUST)
+    with pytest.raises(pytest.skip.Exception, match="permissions invalid"):
+        check_section(found, section)
+
+
+def test_check_section_permissions_lists_both_kinds_of_problem(tmp_path):
+    found = make_case(tmp_path, VALID_TEXT, BOTH_BROKEN)
+    message = (
+        "case/snapshot.json: could not analyse: "
+        "user/erin: group Develpers not found in snapshot; "
+        "could not read trust: role/Deploy: trust policy: needs a Statement"
+    )
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        check_section(found, "permissions")
