@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from iampath.evaluator import action_matches
+from iampath.evaluator import Decision, action_matches
 
 
 class PrincipalKind(StrEnum):
@@ -215,3 +215,57 @@ def trust_statement_route(
     action_ok = _trust_action_matches(statement, action)
     route = _route_for(statement.principals, asker_arn)
     return route if action_ok else None
+
+
+# D82: the order IS the ranking - the strongest way in comes first.
+ROUTE_RANK = (TrustRoute.DIRECT, TrustRoute.EVERYONE, TrustRoute.ACCOUNT)
+
+
+@dataclass(frozen=True)
+class TrustResult:
+    """The trust policy's answer for one asker (D17 shape + the route, D83)."""
+
+    decision: Decision
+    route: TrustRoute | None = None
+    matched_statements: tuple[TrustStatement, ...] = ()
+    conditional: bool = False
+
+
+def evaluate_trust(
+    statements: tuple[TrustStatement, ...], asker_arn: str, action: str
+) -> TrustResult:
+    """Combine every trust statement about this asker (D22's three boxes).
+
+    D83: only the STRONGEST route is reported; `conditional` and the evidence
+    describe that route's own Allow lines (plus any conditional Deny, D18).
+    Every statement is read before deciding, so a broken one always raises.
+    """
+    allows: list[tuple[TrustRoute, TrustStatement]] = []
+    hard_denies: list[TrustStatement] = []
+    soft_denies: list[TrustStatement] = []
+    for statement in statements:
+        route = trust_statement_route(statement, asker_arn, action)
+        if route is None:
+            continue
+        if statement.effect == "Allow":
+            allows.append((route, statement))
+        elif statement.condition:
+            soft_denies.append(statement)
+        else:
+            hard_denies.append(statement)
+
+    if hard_denies:
+        return TrustResult(
+            Decision.EXPLICIT_DENY, matched_statements=tuple(hard_denies)
+        )
+    if not allows:
+        return TrustResult(Decision.IMPLICIT_DENY)
+    best = next(rank for rank in ROUTE_RANK if any(r is rank for r, _ in allows))
+    best_lines = tuple(statement for r, statement in allows if r is best)
+    has_unconditional_line = any(not line.condition for line in best_lines)
+    return TrustResult(
+        Decision.ALLOW,
+        route=best,
+        matched_statements=best_lines + tuple(soft_denies),
+        conditional=(not has_unconditional_line) or bool(soft_denies),
+    )

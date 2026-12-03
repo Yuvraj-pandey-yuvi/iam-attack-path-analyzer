@@ -6,12 +6,15 @@ import re
 
 import pytest
 
+from iampath.evaluator import Decision
 from iampath.trust import (
     PrincipalKind,
     TrustedPrincipal,
+    TrustResult,
     TrustRoute,
     TrustStatement,
     classify_aws_principal,
+    evaluate_trust,
     read_principal,
     read_trust_statement,
     trust_statement_route,
@@ -327,9 +330,11 @@ FRANK = "arn:aws:iam::111122223333:user/frank"
 BOB_ELSEWHERE = "arn:aws:iam::222233334444:user/bob"
 
 
-def trust(principal, action=ASSUME, effect="Allow", key="Action"):
+def trust(principal, action=ASSUME, effect="Allow", key="Action", condition=None):
     """A trust statement read the real way (read_trust_statement)."""
     raw = {"Effect": effect, "Principal": principal, key: action}
+    if condition is not None:
+        raw["Condition"] = condition
     return read_trust_statement(raw, ACCOUNT_ID)
 
 
@@ -414,3 +419,106 @@ def test_trust_statement_route_rejects_broken_action_part(actions, not_actions):
         match="^trust statement needs exactly one of Action / NotAction$",
     ):
         trust_statement_route(statement, ERIN, ASSUME)
+
+
+ALLOW_ERIN = trust({"AWS": ERIN})
+ALLOW_ERIN_WITH_MFA = trust({"AWS": ERIN}, condition=MFA)
+ALLOW_ACCOUNT = trust({"AWS": ACCOUNT_ID})
+ALLOW_EVERYONE = trust("*")
+ALLOW_FRANK = trust({"AWS": FRANK})
+DENY_EVERYONE = trust("*", effect="Deny")
+DENY_ERIN = trust({"AWS": ERIN}, effect="Deny")
+NO_MFA = {"Bool": {"aws:MultiFactorAuthPresent": "false"}}
+DENY_WITHOUT_MFA = trust("*", effect="Deny", condition=NO_MFA)
+DENY_TAG_SESSION = trust("*", action="sts:TagSession", effect="Deny")
+
+EVALUATE_TRUST_CASES = [
+    pytest.param((), TrustResult(Decision.IMPLICIT_DENY), id="1-no-statements"),
+    pytest.param(
+        (ALLOW_ERIN,),
+        TrustResult(Decision.ALLOW, TrustRoute.DIRECT, (ALLOW_ERIN,)),
+        id="2-named",
+    ),
+    pytest.param(
+        (ALLOW_ACCOUNT,),
+        TrustResult(Decision.ALLOW, TrustRoute.ACCOUNT, (ALLOW_ACCOUNT,)),
+        id="3-account",
+    ),
+    pytest.param(
+        (ALLOW_EVERYONE,),
+        TrustResult(Decision.ALLOW, TrustRoute.EVERYONE, (ALLOW_EVERYONE,)),
+        id="4-everyone",
+    ),
+    pytest.param(
+        (ALLOW_FRANK,), TrustResult(Decision.IMPLICIT_DENY), id="5-only-frank"
+    ),
+    pytest.param(
+        (ALLOW_ERIN, DENY_EVERYONE),
+        TrustResult(Decision.EXPLICIT_DENY, matched_statements=(DENY_EVERYONE,)),
+        id="6-ban-beats-pass",
+    ),
+    pytest.param(
+        (ALLOW_ERIN, DENY_WITHOUT_MFA),
+        TrustResult(
+            Decision.ALLOW,
+            TrustRoute.DIRECT,
+            (ALLOW_ERIN, DENY_WITHOUT_MFA),
+            conditional=True,
+        ),
+        id="7-soft-ban-flags",
+    ),
+    pytest.param(
+        (DENY_WITHOUT_MFA,),
+        TrustResult(Decision.IMPLICIT_DENY),
+        id="8-soft-ban-alone-grants-nothing",
+    ),
+    pytest.param(
+        (ALLOW_ERIN_WITH_MFA, ALLOW_ACCOUNT),
+        TrustResult(
+            Decision.ALLOW,
+            TrustRoute.DIRECT,
+            (ALLOW_ERIN_WITH_MFA,),
+            conditional=True,
+        ),
+        id="9-hostel-case-strongest-route-own-condition",
+    ),
+    pytest.param(
+        (ALLOW_ERIN_WITH_MFA, ALLOW_ERIN),
+        TrustResult(
+            Decision.ALLOW, TrustRoute.DIRECT, (ALLOW_ERIN_WITH_MFA, ALLOW_ERIN)
+        ),
+        id="10-one-unconditional-line-is-enough",
+    ),
+    pytest.param(
+        (ALLOW_ACCOUNT, ALLOW_EVERYONE, ALLOW_ERIN),
+        TrustResult(Decision.ALLOW, TrustRoute.DIRECT, (ALLOW_ERIN,)),
+        id="11-strongest-wins-whatever-the-order",
+    ),
+    pytest.param(
+        (DENY_TAG_SESSION, ALLOW_ERIN),
+        TrustResult(Decision.ALLOW, TrustRoute.DIRECT, (ALLOW_ERIN,)),
+        id="12-ban-on-another-action-ignored",
+    ),
+    pytest.param(
+        (DENY_EVERYONE, ALLOW_ERIN, DENY_ERIN),
+        TrustResult(
+            Decision.EXPLICIT_DENY, matched_statements=(DENY_EVERYONE, DENY_ERIN)
+        ),
+        id="13-every-hard-ban-is-evidence",
+    ),
+]
+
+
+@pytest.mark.parametrize(("statements", "expected"), EVALUATE_TRUST_CASES)
+def test_evaluate_trust(statements, expected):
+    assert evaluate_trust(statements, ERIN, ASSUME) == expected
+
+
+def test_broken_statement_after_a_ban_still_raises():
+    # D22 Option A mirrored: every line is read before deciding.
+    broken = TrustStatement("Allow", (ERIN_BY_NAME,))  # neither Action list
+    with pytest.raises(
+        ValueError,
+        match="^trust statement needs exactly one of Action / NotAction$",
+    ):
+        evaluate_trust((DENY_EVERYONE, broken), ERIN, ASSUME)
