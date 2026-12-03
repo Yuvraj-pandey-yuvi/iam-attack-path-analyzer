@@ -1,6 +1,7 @@
 """Trust policies (Phase 2 step 5, D77-D79)."""
 
 import dataclasses
+import json
 import re
 
 import pytest
@@ -8,8 +9,10 @@ import pytest
 from iampath.trust import (
     PrincipalKind,
     TrustedPrincipal,
+    TrustStatement,
     classify_aws_principal,
     read_principal,
+    read_trust_statement,
 )
 
 ACCOUNT_ID = "111122223333"
@@ -196,3 +199,123 @@ BROKEN_PRINCIPALS = [
 def test_read_principal_rejects_broken_shapes(raw, message):
     with pytest.raises(ValueError, match="^" + re.escape(message) + "$"):
         read_principal(raw, ACCOUNT_ID)
+
+
+ASSUME = "sts:AssumeRole"
+MFA = {"Bool": {"aws:MultiFactorAuthPresent": "true"}}
+
+
+def allow_erin(**extra):
+    """A healthy trust statement (erin may AssumeRole) with keys changed/added."""
+    return {
+        "Effect": "Allow",
+        "Principal": {"AWS": ERIN},
+        "Action": ASSUME,
+        **extra,
+    }
+
+
+def without(raw, key):
+    """A copy of a raw statement with one key removed."""
+    return {name: value for name, value in raw.items() if name != key}
+
+
+TRUST_STATEMENT_CASES = [
+    pytest.param(
+        allow_erin(),
+        TrustStatement("Allow", (ERIN_BY_NAME,), actions=(ASSUME,)),
+        id="1-allow-erin",
+    ),
+    pytest.param(
+        allow_erin(Condition=MFA, Sid="NeedsMfa"),
+        TrustStatement(
+            "Allow", (ERIN_BY_NAME,), actions=(ASSUME,), condition=MFA, sid="NeedsMfa"
+        ),
+        id="2-condition-and-sid-kept",
+    ),
+    pytest.param(
+        {"Effect": "Deny", "Principal": "*", "Action": [ASSUME, "sts:TagSession"]},
+        TrustStatement("Deny", (EVERYONE,), actions=(ASSUME, "sts:TagSession")),
+        id="3-deny-everyone-two-actions",
+    ),
+    pytest.param(
+        allow_erin(Condition={}),
+        TrustStatement("Allow", (ERIN_BY_NAME,), actions=(ASSUME,)),
+        id="4-empty-condition-is-none",
+    ),
+    pytest.param(
+        without(allow_erin(NotAction="sts:TagSession"), "Action"),
+        TrustStatement("Allow", (ERIN_BY_NAME,), not_actions=("sts:TagSession",)),
+        id="5-not-action",
+    ),
+]
+
+
+@pytest.mark.parametrize(("raw", "expected"), TRUST_STATEMENT_CASES)
+def test_read_trust_statement(raw, expected):
+    assert read_trust_statement(raw, ACCOUNT_ID) == expected
+
+
+BROKEN_TRUST_STATEMENTS = [
+    pytest.param(
+        [allow_erin()],
+        "trust statement must be an object, got " + json.dumps([allow_erin()]),
+        id="6-not-an-object",
+    ),
+    pytest.param(
+        without(allow_erin(Principle={"AWS": ERIN}), "Principal"),
+        'trust statement: unknown key(s) ["Principle"]',
+        id="7-typo-key-named-before-missing-principal",
+    ),
+    pytest.param(
+        allow_erin(Effect="allow"),
+        'Effect must be "Allow" or "Deny", got "allow"',
+        id="8-lowercase-effect",
+    ),
+    pytest.param(
+        without(allow_erin(), "Effect"),
+        'Effect must be "Allow" or "Deny", got null',
+        id="9-missing-effect",
+    ),
+    pytest.param(
+        without(allow_erin(NotPrincipal={"AWS": ERIN}), "Principal"),
+        '["NotPrincipal"] not allowed in a trust policy statement',
+        id="10-not-principal-named-before-missing-principal",
+    ),
+    pytest.param(
+        allow_erin(Resource="*"),
+        '["Resource"] not allowed in a trust policy statement',
+        id="11-resource",
+    ),
+    pytest.param(
+        without(allow_erin(), "Principal"),
+        "trust statement needs a Principal",
+        id="12-no-principal",
+    ),
+    pytest.param(
+        allow_erin(NotAction="sts:TagSession"),
+        "trust statement needs exactly one of Action / NotAction",
+        id="13-both-action-and-not-action",
+    ),
+    pytest.param(
+        without(allow_erin(), "Action"),
+        "trust statement needs exactly one of Action / NotAction",
+        id="14-neither-action-nor-not-action",
+    ),
+    pytest.param(
+        allow_erin(Action=[]),
+        "Action: must be a string or a non-empty list, got []",
+        id="15-empty-action-list",
+    ),
+    pytest.param(
+        allow_erin(Principal={"Aws": ERIN}),
+        'Principal: unknown key(s) ["Aws"]',
+        id="16-principal-error-passes-through",
+    ),
+]
+
+
+@pytest.mark.parametrize(("raw", "message"), BROKEN_TRUST_STATEMENTS)
+def test_read_trust_statement_rejects_broken_shapes(raw, message):
+    with pytest.raises(ValueError, match="^" + re.escape(message) + "$"):
+        read_trust_statement(raw, ACCOUNT_ID)

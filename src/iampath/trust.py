@@ -55,21 +55,20 @@ def classify_aws_principal(value: str, account_id: str) -> TrustedPrincipal:
 PRINCIPAL_KEYS = ("AWS", "Service", "Federated", "CanonicalUser")
 
 
-def _principal_strings(value: Any, key: str) -> tuple[str, ...]:
-    """The strings under one Principal key: one string or a non-empty list (D80)."""
+def _string_list(value: Any, where: str) -> tuple[str, ...]:
+    """One string or a non-empty list of non-empty strings (D80)."""
     if isinstance(value, str):
         values = [value]
     elif isinstance(value, list) and value:
         values = value
     else:
         raise ValueError(
-            f'Principal "{key}": must be a string or a non-empty list, '
-            f"got {json.dumps(value)}"
+            f"{where}: must be a string or a non-empty list, got {json.dumps(value)}"
         )
     for item in values:
         if not isinstance(item, str) or not item:
             raise ValueError(
-                f'Principal "{key}": every entry must be a non-empty string, '
+                f"{where}: every entry must be a non-empty string, "
                 f"got {json.dumps(item)}"
             )
     return tuple(values)
@@ -94,7 +93,7 @@ def read_principal(raw: Any, account_id: str) -> tuple[TrustedPrincipal, ...]:
     for key in PRINCIPAL_KEYS:
         if key not in raw:
             continue
-        for value in _principal_strings(raw[key], key):
+        for value in _string_list(raw[key], f'Principal "{key}"'):
             if key == "AWS":
                 found.append(classify_aws_principal(value, account_id))
             elif key == "Service":
@@ -102,3 +101,58 @@ def read_principal(raw: Any, account_id: str) -> tuple[TrustedPrincipal, ...]:
             else:
                 found.append(TrustedPrincipal(PrincipalKind.OTHER, value))
     return tuple(found)
+
+
+# D81: a trust statement holds exactly what AWS allows in one - no Resource.
+TRUST_STATEMENT_KEYS = frozenset(
+    {"Sid", "Effect", "Principal", "Action", "NotAction", "Condition"}
+)
+# Known policy elements that AWS refuses in a trust policy: own messages below.
+NOT_ALLOWED_IN_TRUST = frozenset({"NotPrincipal", "Resource", "NotResource"})
+
+
+@dataclass(frozen=True)
+class TrustStatement:
+    effect: str
+    principals: tuple[TrustedPrincipal, ...]
+    actions: tuple[str, ...] = ()
+    not_actions: tuple[str, ...] = ()
+    condition: dict[str, Any] | None = None
+    sid: str | None = None
+
+
+def read_trust_statement(raw: Any, account_id: str) -> TrustStatement:
+    """Turn one raw trust-policy statement into a TrustStatement (D81).
+
+    D80: every shape AWS would reject raises ValueError. The most specific
+    problem is reported first (NotPrincipal before "Principal missing").
+    """
+    if not isinstance(raw, dict):
+        raise ValueError(f"trust statement must be an object, got {json.dumps(raw)}")
+    unknown = sorted(set(raw) - TRUST_STATEMENT_KEYS - NOT_ALLOWED_IN_TRUST)
+    if unknown:
+        raise ValueError(f"trust statement: unknown key(s) {json.dumps(unknown)}")
+    effect = raw.get("Effect")
+    if effect not in ("Allow", "Deny"):
+        raise ValueError(f'Effect must be "Allow" or "Deny", got {json.dumps(effect)}')
+    not_allowed = sorted(set(raw) & NOT_ALLOWED_IN_TRUST)
+    if not_allowed:
+        raise ValueError(
+            f"{json.dumps(not_allowed)} not allowed in a trust policy statement"
+        )
+    if "Principal" not in raw:
+        raise ValueError("trust statement needs a Principal")
+    has_action = "Action" in raw
+    has_not_action = "NotAction" in raw
+    if has_action == has_not_action:
+        raise ValueError("trust statement needs exactly one of Action / NotAction")
+    return TrustStatement(
+        effect=effect,
+        principals=read_principal(raw["Principal"], account_id),
+        actions=_string_list(raw["Action"], "Action") if has_action else (),
+        not_actions=(
+            _string_list(raw["NotAction"], "NotAction") if has_not_action else ()
+        ),
+        condition=raw.get("Condition") or None,
+        sid=raw.get("Sid"),
+    )
