@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from iampath.evaluator import action_matches
+
 
 class PrincipalKind(StrEnum):
     PRINCIPAL = "principal"  # a user or role in this account, named directly
@@ -156,3 +158,60 @@ def read_trust_statement(raw: Any, account_id: str) -> TrustStatement:
         condition=raw.get("Condition") or None,
         sid=raw.get("Sid"),
     )
+
+
+class TrustRoute(StrEnum):
+    """HOW a trust statement lets an asker in (D77, D82)."""
+
+    DIRECT = "direct"  # named by ARN: the trust policy alone is enough
+    EVERYONE = "everyone"  # "*": treated like DIRECT, labelled (prove in a lab)
+    ACCOUNT = "account"  # the whole account: asker's own policies must allow too
+
+
+def _trust_action_matches(statement: TrustStatement, action: str) -> bool:
+    """Action = 'only these'; NotAction = 'everything except these' (D21 shape).
+
+    Raises on neither/both: `not any(())` is True, so a statement with no
+    actions would silently cover every action (the D21 empty-tuple trap).
+    """
+    has_actions = bool(statement.actions)
+    has_not_actions = bool(statement.not_actions)
+    if has_actions == has_not_actions:
+        raise ValueError("trust statement needs exactly one of Action / NotAction")
+    if has_actions:
+        return any(action_matches(pattern, action) for pattern in statement.actions)
+    return not any(action_matches(pattern, action) for pattern in statement.not_actions)
+
+
+def _route_for(
+    principals: tuple[TrustedPrincipal, ...], asker_arn: str
+) -> TrustRoute | None:
+    """The strongest way this Principal list names the asker, or None.
+
+    DIRECT beats EVERYONE beats ACCOUNT, wherever they sit in the list.
+    Service / other entries never name a user or role.
+    """
+    if any(
+        principal.kind is PrincipalKind.PRINCIPAL and principal.value == asker_arn
+        for principal in principals
+    ):
+        return TrustRoute.DIRECT
+    if any(principal.kind is PrincipalKind.EVERYONE for principal in principals):
+        return TrustRoute.EVERYONE
+    if any(principal.kind is PrincipalKind.ACCOUNT for principal in principals):
+        return TrustRoute.ACCOUNT
+    return None
+
+
+def trust_statement_route(
+    statement: TrustStatement, asker_arn: str, action: str
+) -> TrustRoute | None:
+    """Is this trust statement ABOUT this asker doing this action, and how?
+
+    Effect is ignored here (combining decides Allow vs Deny, like D21/D22).
+    Both halves are always evaluated, so a broken statement raises whichever
+    asker is asked (D21: no short-circuit).
+    """
+    action_ok = _trust_action_matches(statement, action)
+    route = _route_for(statement.principals, asker_arn)
+    return route if action_ok else None

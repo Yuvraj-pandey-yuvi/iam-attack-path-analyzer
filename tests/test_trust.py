@@ -9,10 +9,12 @@ import pytest
 from iampath.trust import (
     PrincipalKind,
     TrustedPrincipal,
+    TrustRoute,
     TrustStatement,
     classify_aws_principal,
     read_principal,
     read_trust_statement,
+    trust_statement_route,
 )
 
 ACCOUNT_ID = "111122223333"
@@ -319,3 +321,96 @@ BROKEN_TRUST_STATEMENTS = [
 def test_read_trust_statement_rejects_broken_shapes(raw, message):
     with pytest.raises(ValueError, match="^" + re.escape(message) + "$"):
         read_trust_statement(raw, ACCOUNT_ID)
+
+
+FRANK = "arn:aws:iam::111122223333:user/frank"
+BOB_ELSEWHERE = "arn:aws:iam::222233334444:user/bob"
+
+
+def trust(principal, action=ASSUME, effect="Allow", key="Action"):
+    """A trust statement read the real way (read_trust_statement)."""
+    raw = {"Effect": effect, "Principal": principal, key: action}
+    return read_trust_statement(raw, ACCOUNT_ID)
+
+
+ROUTE_CASES = [
+    pytest.param(trust({"AWS": ERIN}), TrustRoute.DIRECT, id="1-named"),
+    pytest.param(trust({"AWS": FRANK}), None, id="2-someone-else-named"),
+    pytest.param(
+        trust({"AWS": "arn:aws:iam::111122223333:root"}),
+        TrustRoute.ACCOUNT,
+        id="3-account-root",
+    ),
+    pytest.param(trust("*"), TrustRoute.EVERYONE, id="4-everyone"),
+    pytest.param(trust({"Service": EC2}), None, id="5-service-never-a-user"),
+    pytest.param(trust({"Federated": SAML}), None, id="6-federated-never-a-user"),
+    pytest.param(trust({"AWS": BOB_ELSEWHERE}), None, id="7-other-account"),
+    pytest.param(
+        trust({"AWS": [FRANK, ACCOUNT_ID]}), TrustRoute.ACCOUNT, id="8-frank-or-account"
+    ),
+    pytest.param(
+        trust({"AWS": [ACCOUNT_ID, ERIN]}),
+        TrustRoute.DIRECT,
+        id="9-direct-beats-account",
+    ),
+    pytest.param(
+        trust({"AWS": [ACCOUNT_ID, "*", ERIN]}),
+        TrustRoute.DIRECT,
+        id="10-direct-beats-everyone",
+    ),
+    pytest.param(
+        trust({"AWS": [ACCOUNT_ID, "*"]}),
+        TrustRoute.EVERYONE,
+        id="11-everyone-beats-account",
+    ),
+    pytest.param(
+        trust({"AWS": ERIN}, action="sts:TagSession"), None, id="12-other-action"
+    ),
+    pytest.param(
+        trust({"AWS": ERIN}, action="sts:*"), TrustRoute.DIRECT, id="13-action-wildcard"
+    ),
+    pytest.param(
+        trust({"AWS": ERIN}, action="STS:assumerole"),
+        TrustRoute.DIRECT,
+        id="14-action-ignores-case",
+    ),
+    pytest.param(
+        trust({"AWS": ERIN}, action="sts:TagSession", key="NotAction"),
+        TrustRoute.DIRECT,
+        id="15-not-action-excludes-something-else",
+    ),
+    pytest.param(
+        trust({"AWS": ERIN}, action=ASSUME, key="NotAction"),
+        None,
+        id="16-not-action-excludes-assume-role",
+    ),
+    pytest.param(
+        trust({"AWS": ERIN}, effect="Deny"),
+        TrustRoute.DIRECT,
+        id="17-effect-ignored-here",
+    ),
+]
+
+
+@pytest.mark.parametrize(("statement", "expected"), ROUTE_CASES)
+def test_trust_statement_route(statement, expected):
+    assert trust_statement_route(statement, ERIN, ASSUME) is expected
+
+
+@pytest.mark.parametrize(
+    ("actions", "not_actions"),
+    [
+        pytest.param((), (), id="neither"),
+        pytest.param((ASSUME,), ("sts:TagSession",), id="both"),
+    ],
+)
+def test_trust_statement_route_rejects_broken_action_part(actions, not_actions):
+    # Built directly, skipping read_trust_statement (like D21's broken cases).
+    statement = TrustStatement(
+        "Allow", (ERIN_BY_NAME,), actions=actions, not_actions=not_actions
+    )
+    with pytest.raises(
+        ValueError,
+        match="^trust statement needs exactly one of Action / NotAction$",
+    ):
+        trust_statement_route(statement, ERIN, ASSUME)
