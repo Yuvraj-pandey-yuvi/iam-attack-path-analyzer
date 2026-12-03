@@ -14,6 +14,7 @@ from enum import StrEnum
 from typing import Any
 
 from iampath.evaluator import Decision, action_matches
+from iampath.snapshot import Snapshot
 
 
 class PrincipalKind(StrEnum):
@@ -268,4 +269,62 @@ def evaluate_trust(
         route=best,
         matched_statements=best_lines + tuple(soft_denies),
         conditional=(not has_unconditional_line) or bool(soft_denies),
+    )
+
+
+TRUST_DOCUMENT_KEYS = frozenset({"Version", "Id", "Statement"})
+
+
+def read_trust_document(document: Any, account_id: str) -> tuple[TrustStatement, ...]:
+    """A role's whole trust policy -> its statements, in order (D80).
+
+    "Statement" may be one object or a non-empty list. A broken statement's
+    error names its position: "Statement[1]: ...".
+    """
+    if not isinstance(document, dict):
+        raise ValueError(f"trust policy must be an object, got {json.dumps(document)}")
+    unknown = sorted(set(document) - TRUST_DOCUMENT_KEYS)
+    if unknown:
+        raise ValueError(f"trust policy: unknown key(s) {json.dumps(unknown)}")
+    if "Statement" not in document:
+        raise ValueError("trust policy needs a Statement")
+    raw_statements = document["Statement"]
+    if isinstance(raw_statements, dict):
+        raw_statements = [raw_statements]
+    elif not isinstance(raw_statements, list) or not raw_statements:
+        raise ValueError(
+            "Statement must be an object or a non-empty list, "
+            f"got {json.dumps(raw_statements)}"
+        )
+    statements = []
+    for position, raw in enumerate(raw_statements):
+        try:
+            statements.append(read_trust_statement(raw, account_id))
+        except ValueError as error:
+            raise ValueError(f"Statement[{position}]: {error}") from error
+    return tuple(statements)
+
+
+@dataclass(frozen=True)
+class RoleTrust:
+    # D84: a role whose trust policy can't be read is still an asker (its
+    # own permissions live in AccountPermissions); only "who can become it?"
+    # is unknown. Same rule as D59: nothing modifies these dicts afterwards.
+    statements_by_role_arn: dict[str, tuple[TrustStatement, ...]]
+    could_not_read: dict[str, str]
+
+
+def build_role_trust(snapshot: Snapshot) -> RoleTrust:
+    """Read every role's trust policy once (D54 style), recording broken ones."""
+    statements_by_role_arn: dict[str, tuple[TrustStatement, ...]] = {}
+    could_not_read: dict[str, str] = {}
+    for role in snapshot.roles:
+        try:
+            statements_by_role_arn[role.arn] = read_trust_document(
+                role.trust_document, snapshot.account_id
+            )
+        except ValueError as error:
+            could_not_read[role.arn] = f"role/{role.name}: trust policy: {error}"
+    return RoleTrust(
+        statements_by_role_arn=statements_by_role_arn, could_not_read=could_not_read
     )

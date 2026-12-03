@@ -3,19 +3,24 @@
 import dataclasses
 import json
 import re
+from pathlib import Path
 
 import pytest
 
 from iampath.evaluator import Decision
+from iampath.snapshot import Role, Snapshot, load_snapshot
 from iampath.trust import (
     PrincipalKind,
+    RoleTrust,
     TrustedPrincipal,
     TrustResult,
     TrustRoute,
     TrustStatement,
+    build_role_trust,
     classify_aws_principal,
     evaluate_trust,
     read_principal,
+    read_trust_document,
     read_trust_statement,
     trust_statement_route,
 )
@@ -522,3 +527,138 @@ def test_broken_statement_after_a_ban_still_raises():
         match="^trust statement needs exactly one of Action / NotAction$",
     ):
         evaluate_trust((DENY_EVERYONE, broken), ERIN, ASSUME)
+
+
+RAW_ALLOW_ERIN = {"Effect": "Allow", "Principal": {"AWS": ERIN}, "Action": ASSUME}
+RAW_ALLOW_EC2 = {"Effect": "Allow", "Principal": {"Service": EC2}, "Action": ASSUME}
+RAW_TYPO = {"Effect": "Allow", "Principal": {"Aws": ERIN}, "Action": ASSUME}
+EC2_TRUST = TrustStatement(
+    "Allow", (TrustedPrincipal(PrincipalKind.SERVICE, EC2),), actions=(ASSUME,)
+)
+
+TRUST_DOCUMENT_CASES = [
+    pytest.param(
+        {"Version": "2012-10-17", "Statement": [RAW_ALLOW_ERIN, RAW_ALLOW_EC2]},
+        (ALLOW_ERIN, EC2_TRUST),
+        id="1-list-in-order",
+    ),
+    pytest.param({"Statement": RAW_ALLOW_ERIN}, (ALLOW_ERIN,), id="2-single-object"),
+    pytest.param(
+        {"Version": "2012-10-17", "Id": "trust-1", "Statement": [RAW_ALLOW_ERIN]},
+        (ALLOW_ERIN,),
+        id="3-id-allowed",
+    ),
+]
+
+
+@pytest.mark.parametrize(("document", "expected"), TRUST_DOCUMENT_CASES)
+def test_read_trust_document(document, expected):
+    assert read_trust_document(document, ACCOUNT_ID) == expected
+
+
+BROKEN_TRUST_DOCUMENTS = [
+    pytest.param(
+        [RAW_ALLOW_ERIN],
+        "trust policy must be an object, got " + json.dumps([RAW_ALLOW_ERIN]),
+        id="4-not-an-object",
+    ),
+    pytest.param(
+        {"Statment": [RAW_ALLOW_ERIN]},
+        'trust policy: unknown key(s) ["Statment"]',
+        id="5-typo-named-before-missing-statement",
+    ),
+    pytest.param(
+        {"Version": "2012-10-17"},
+        "trust policy needs a Statement",
+        id="6-no-statement",
+    ),
+    pytest.param(
+        {"Statement": []},
+        "Statement must be an object or a non-empty list, got []",
+        id="7-empty-list",
+    ),
+    pytest.param(
+        {"Statement": "Allow"},
+        'Statement must be an object or a non-empty list, got "Allow"',
+        id="8-string",
+    ),
+    pytest.param(
+        {"Statement": [RAW_ALLOW_ERIN, RAW_TYPO]},
+        'Statement[1]: Principal: unknown key(s) ["Aws"]',
+        id="9-position-of-broken-statement",
+    ),
+]
+
+
+@pytest.mark.parametrize(("document", "message"), BROKEN_TRUST_DOCUMENTS)
+def test_read_trust_document_rejects_broken_shapes(document, message):
+    with pytest.raises(ValueError, match="^" + re.escape(message) + "$"):
+        read_trust_document(document, ACCOUNT_ID)
+
+
+ROLE_A = Role(
+    name="RoleA",
+    arn="arn:aws:iam::111122223333:role/RoleA",
+    trust_document={"Statement": RAW_ALLOW_ERIN},
+)
+ROLE_B = Role(
+    name="RoleB",
+    arn="arn:aws:iam::111122223333:role/RoleB",
+    trust_document={"Statement": [RAW_ALLOW_EC2]},
+)
+ROLE_B_TYPO = dataclasses.replace(ROLE_B, trust_document={"Statement": [RAW_TYPO]})
+
+
+def test_build_role_trust_reads_every_role_in_order():
+    trust_by_role = build_role_trust(
+        Snapshot(account_id=ACCOUNT_ID, roles=(ROLE_A, ROLE_B))
+    )
+    assert trust_by_role == RoleTrust(
+        statements_by_role_arn={ROLE_A.arn: (ALLOW_ERIN,), ROLE_B.arn: (EC2_TRUST,)},
+        could_not_read={},
+    )
+    assert list(trust_by_role.statements_by_role_arn) == [ROLE_A.arn, ROLE_B.arn]
+
+
+def test_build_role_trust_records_a_broken_role_and_keeps_going():
+    trust_by_role = build_role_trust(
+        Snapshot(account_id=ACCOUNT_ID, roles=(ROLE_B_TYPO, ROLE_A))
+    )
+    assert trust_by_role == RoleTrust(
+        statements_by_role_arn={ROLE_A.arn: (ALLOW_ERIN,)},
+        could_not_read={
+            ROLE_B.arn: "role/RoleB: trust policy: Statement[0]: Principal: "
+            'unknown key(s) ["Aws"]'
+        },
+    )
+
+
+def test_build_role_trust_with_no_roles():
+    assert build_role_trust(Snapshot(account_id=ACCOUNT_ID)) == RoleTrust({}, {})
+
+
+CHAIN_SNAPSHOT = (
+    Path(__file__).parent / "fixtures/rule14_assume_role_chain/snapshot.json"
+)
+CHAIN_ACCOUNT = "arn:aws:iam::111122223333"
+
+
+@pytest.mark.parametrize(
+    ("asker", "role", "decision", "route"),
+    [
+        pytest.param("user/erin", "role/RoleA", Decision.ALLOW, TrustRoute.DIRECT),
+        pytest.param("role/RoleA", "role/AdminRole", Decision.ALLOW, TrustRoute.DIRECT),
+        pytest.param("user/erin", "role/AdminRole", Decision.IMPLICIT_DENY, None),
+    ],
+)
+def test_chain_fixture_trust_end_to_end(asker, role, decision, route):
+    # The real fixture file, through loader -> build_role_trust -> evaluate_trust.
+    snapshot = load_snapshot(json.loads(CHAIN_SNAPSHOT.read_text(encoding="utf-8")))
+    trust_by_role = build_role_trust(snapshot)
+    assert trust_by_role.could_not_read == {}
+    result = evaluate_trust(
+        trust_by_role.statements_by_role_arn[f"{CHAIN_ACCOUNT}:{role}"],
+        f"{CHAIN_ACCOUNT}:{asker}",
+        ASSUME,
+    )
+    assert (result.decision, result.route) == (decision, route)
