@@ -4,7 +4,11 @@ import pytest
 
 from iampath.account import build_account_permissions, can
 from iampath.edges import Edge
-from iampath.rules.reach import create_access_key, create_login_profile
+from iampath.rules.reach import (
+    create_access_key,
+    create_login_profile,
+    update_login_profile,
+)
 from iampath.snapshot import InlinePolicy, Role, Snapshot, User
 
 ACCOUNT = "111122223333"
@@ -153,4 +157,47 @@ def test_rule11_is_not_fooled_by_rule10s_action():
     erin = user("erin", allow(CREATE_KEY, FRANK_ARN))
     frank = user("frank", has_console_password=False)
     _, edges = run_rule11(ERIN_ARN, (erin, frank))
+    assert edges == []
+
+
+UPDATE_LOGIN = "iam:UpdateLoginProfile"
+
+
+def run_rule12(asker_arn, users):
+    snapshot = Snapshot(account_id=ACCOUNT, users=users)
+    account = build_account_permissions(snapshot)
+    return account, update_login_profile(account, snapshot, asker_arn)
+
+
+def test_rule12_reaches_a_user_who_has_a_password():
+    erin = user("erin", allow(UPDATE_LOGIN, FRANK_ARN))
+    frank = user("frank", has_console_password=True)
+    account, edges = run_rule12(ERIN_ARN, (erin, frank))
+    update = can(account, ERIN_ARN, UPDATE_LOGIN, FRANK_ARN)
+    assert edges == [Edge(ERIN_ARN, FRANK_ARN, 12, (update,))]
+
+
+def test_rule12_unknown_password_keeps_the_line_unconfirmed():
+    erin = user("erin", allow(UPDATE_LOGIN, FRANK_ARN))
+    account, edges = run_rule12(ERIN_ARN, (erin, user("frank")))
+    update = can(account, ERIN_ARN, UPDATE_LOGIN, FRANK_ARN)
+    assert edges == [
+        Edge(ERIN_ARN, FRANK_ARN, 12, (update,), ("has_console_password",))
+    ]
+
+
+def test_rule12_no_password_is_no_line_and_nothing_unblocks_it():
+    # D91: nothing to change. Even CreateLoginProfile doesn't help HERE -
+    # that is rule 11's own line, never rule 12's.
+    erin = user("erin", allow(UPDATE_LOGIN, FRANK_ARN), allow(CREATE_LOGIN, FRANK_ARN))
+    frank = user("frank", has_console_password=False)
+    _, edges = run_rule12(ERIN_ARN, (erin, frank))
+    assert edges == []
+
+
+def test_rule12_is_not_fooled_by_rule11s_action():
+    # Copy-paste guard: CreateLoginProfile is rule 11's permission.
+    erin = user("erin", allow(CREATE_LOGIN, FRANK_ARN))
+    frank = user("frank", has_console_password=True)
+    _, edges = run_rule12(ERIN_ARN, (erin, frank))
     assert edges == []

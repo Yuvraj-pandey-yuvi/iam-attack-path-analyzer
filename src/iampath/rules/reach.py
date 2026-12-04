@@ -24,14 +24,15 @@ def _reach_each_user(
     rule: int,
     fact: str,
     blocked: Callable[[Any], bool],
-    unblock_action: str,
+    unblock_action: str | None,
 ) -> list[Edge]:
     """D90: the shared shape of rules 10-12 - one action on each other user.
 
     A fact about the user (named by `fact`) may block the action (D87, D89).
     Unknown -> line, marked unconfirmed (D30, D85). Not blocked -> line.
     Blocked -> line only if `unblock_action` is allowed too, with both
-    answers as evidence, in the order asked.
+    answers as evidence, in the order asked. No unblock_action (None)
+    -> a blocked user gets no line (rule 12, D91).
     """
     edges: list[Edge] = []
     for user in snapshot.users:
@@ -46,7 +47,7 @@ def _reach_each_user(
             edges.append(Edge(asker_arn, user.arn, rule, (first,), (fact,)))
         elif not blocked(value):
             edges.append(Edge(asker_arn, user.arn, rule, (first,)))
-        else:
+        elif unblock_action is not None:
             second = can(account, asker_arn, unblock_action, user.arn)
             if second.decision == Decision.ALLOW:
                 edges.append(Edge(asker_arn, user.arn, rule, (first, second)))
@@ -90,4 +91,25 @@ def create_login_profile(
         fact="has_console_password",
         blocked=lambda has_password: has_password,
         unblock_action="iam:DeleteLoginProfile",
+    )
+
+
+def update_login_profile(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 12: iam:UpdateLoginProfile on a user -> reach line to that user.
+
+    D91: the asker sets a new console password. Blocked when the user has no
+    password (nothing to change); nothing unblocks it - creating the first
+    password is rule 11's own line.
+    """
+    return _reach_each_user(
+        account,
+        snapshot,
+        asker_arn,
+        action="iam:UpdateLoginProfile",
+        rule=12,
+        fact="has_console_password",
+        blocked=lambda has_password: not has_password,
+        unblock_action=None,
     )
