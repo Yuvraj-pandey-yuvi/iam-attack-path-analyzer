@@ -1093,9 +1093,19 @@ def test_check_section_skips_later_rows_after_a_duplicate_arn(tmp_path):
 
 
 def test_check_section_edges_row_skips_rules_not_built_yet(tmp_path):
-    # VALID_TEXT names rule 14; the real RULES doesn't have it yet.
-    found = make_case(tmp_path, VALID_TEXT, MINIMAL_SNAPSHOT)
-    message = "rules not built yet: 14"
+    # The real RULES doesn't have rule 21 yet. Step 7 builds it: then this
+    # test needs another unbuilt rule, or goes once all 21 rules exist.
+    text = json.dumps(
+        {
+            "rules": [21],
+            "edges": [],
+            "admins": [],
+            "shortest_paths": {},
+            "can_reach": {},
+        }
+    )
+    found = make_case(tmp_path, text, MINIMAL_SNAPSHOT)
+    message = "rules not built yet: 21"
     with pytest.raises(pytest.skip.Exception, match=f"^{re.escape(message)}$"):
         check_section(found, "edges")
 

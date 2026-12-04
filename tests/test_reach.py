@@ -4,12 +4,15 @@ import pytest
 
 from iampath.account import build_account_permissions, can
 from iampath.edges import Edge
+from iampath.evaluator import Decision
 from iampath.rules.reach import (
+    assume_role,
     create_access_key,
     create_login_profile,
     update_login_profile,
 )
 from iampath.snapshot import InlinePolicy, Role, Snapshot, User
+from iampath.trust import TrustRoute, evaluate_trust
 
 ACCOUNT = "111122223333"
 ERIN_ARN = f"arn:aws:iam::{ACCOUNT}:user/erin"
@@ -201,3 +204,143 @@ def test_rule12_is_not_fooled_by_rule11s_action():
     frank = user("frank", has_console_password=True)
     _, edges = run_rule12(ERIN_ARN, (erin, frank))
     assert edges == []
+
+
+ASSUME = "sts:AssumeRole"
+ROLE_A_ARN = f"arn:aws:iam::{ACCOUNT}:role/RoleA"
+ADMIN_ROLE_ARN = f"arn:aws:iam::{ACCOUNT}:role/AdminRole"
+NO_MFA = {"Bool": {"aws:MultiFactorAuthPresent": "false"}}
+
+
+def trusts(principal):
+    """A trust policy letting `principal` (an ARN, account id or "*") in."""
+    return {
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Effect": "Allow", "Principal": {"AWS": principal}, "Action": ASSUME}
+        ],
+    }
+
+
+def role(name, trust_document, *statements):
+    inline = ()
+    if statements:
+        document = {"Version": "2012-10-17", "Statement": list(statements)}
+        inline = (InlinePolicy(name="test", document=document),)
+    return Role(
+        name=name,
+        arn=f"arn:aws:iam::{ACCOUNT}:role/{name}",
+        trust_document=trust_document,
+        inline_policies=inline,
+    )
+
+
+def run_rule14(asker_arn, users=(), roles=()):
+    snapshot = Snapshot(account_id=ACCOUNT, users=users, roles=roles)
+    account = build_account_permissions(snapshot)
+    return account, assume_role(account, snapshot, asker_arn)
+
+
+def evidence_for(account, asker_arn, role_arn):
+    """The two answers rule 14 must carry, in the order asked (D92)."""
+    statements = account.role_trust.statements_by_role_arn[role_arn]
+    return (
+        evaluate_trust(statements, asker_arn, ASSUME),
+        can(account, asker_arn, ASSUME, role_arn),
+    )
+
+
+def test_rule14_trust_naming_you_is_enough_on_its_own():
+    # D77 case 1: erin has NO policies; the trust policy names her directly.
+    account, edges = run_rule14(
+        ERIN_ARN, users=(user("erin"),), roles=(role("RoleA", trusts(ERIN_ARN)),)
+    )
+    evidence = evidence_for(account, ERIN_ARN, ROLE_A_ARN)
+    assert evidence[1].decision == Decision.IMPLICIT_DENY  # D92: kept anyway
+    assert edges == [Edge(ERIN_ARN, ROLE_A_ARN, 14, evidence)]
+
+
+def test_rule14_your_own_explicit_deny_still_blocks_a_direct_trust():
+    # D77 case 3: a ban anywhere wins.
+    erin = user("erin", {"Effect": "Deny", "Action": ASSUME, "Resource": "*"})
+    _, edges = run_rule14(
+        ERIN_ARN, users=(erin,), roles=(role("RoleA", trusts(ERIN_ARN)),)
+    )
+    assert edges == []
+
+
+def test_rule14_trusting_the_account_needs_your_own_allow():
+    # D77 case 2: the account is trusted, erin's own policies say nothing.
+    _, edges = run_rule14(
+        ERIN_ARN, users=(user("erin"),), roles=(role("RoleA", trusts(ACCOUNT)),)
+    )
+    assert edges == []
+
+
+def test_rule14_trusting_the_account_plus_your_own_allow_is_a_line():
+    erin = user("erin", allow(ASSUME, ROLE_A_ARN))
+    account, edges = run_rule14(
+        ERIN_ARN, users=(erin,), roles=(role("RoleA", trusts(ACCOUNT)),)
+    )
+    evidence = evidence_for(account, ERIN_ARN, ROLE_A_ARN)
+    assert evidence[0].route == TrustRoute.ACCOUNT
+    assert edges == [Edge(ERIN_ARN, ROLE_A_ARN, 14, evidence)]
+
+
+def test_rule14_trusting_everyone_is_a_line_labelled_everyone():
+    # D82: "*" is treated like naming the asker, but keeps its own label.
+    _, edges = run_rule14(
+        ERIN_ARN, users=(user("erin"),), roles=(role("RoleA", trusts("*")),)
+    )
+    assert [edge.evidence[0].route for edge in edges] == [TrustRoute.EVERYONE]
+
+
+def test_rule14_trust_naming_someone_else_is_no_line():
+    _, edges = run_rule14(
+        ERIN_ARN,
+        users=(user("erin", allow(ASSUME, "*")), user("frank")),
+        roles=(role("RoleA", trusts(FRANK_ARN)),),
+    )
+    assert edges == []
+
+
+def test_rule14_a_role_can_assume_another_role():
+    # Chains: roles are askers too (the analysed principals include roles).
+    role_a = role("RoleA", trusts(ERIN_ARN))
+    admin = role("AdminRole", trusts(ROLE_A_ARN))
+    _, edges = run_rule14(ROLE_A_ARN, roles=(role_a, admin))
+    assert [(edge.source, edge.target) for edge in edges] == [
+        (ROLE_A_ARN, ADMIN_ROLE_ARN)
+    ]
+
+
+def test_rule14_never_draws_a_line_from_a_role_to_itself():
+    # D88: RoleA trusts the whole account, and may assume anything.
+    role_a = role("RoleA", trusts(ACCOUNT), allow(ASSUME, "*"))
+    _, edges = run_rule14(ROLE_A_ARN, roles=(role_a,))
+    assert edges == []
+
+
+def test_rule14_no_line_into_a_role_whose_trust_policy_is_unreadable():
+    # D84: RoleB's trust policy is {} (no Statement) - only RoleA is a target.
+    erin = user("erin", allow(ASSUME, "*"))
+    roles = (role("RoleA", trusts(ACCOUNT)), role("RoleB", {}))
+    _, edges = run_rule14(ERIN_ARN, users=(erin,), roles=roles)
+    assert [edge.target for edge in edges] == [ROLE_A_ARN]
+
+
+def test_rule14_your_own_conditional_deny_makes_the_line_conditional():
+    # D93 end to end: "Deny AssumeRole unless MFA" on erin, direct trust.
+    deny_without_mfa = {
+        "Effect": "Deny",
+        "Action": ASSUME,
+        "Resource": "*",
+        "Condition": NO_MFA,
+    }
+    _, edges = run_rule14(
+        ERIN_ARN,
+        users=(user("erin", deny_without_mfa),),
+        roles=(role("RoleA", trusts(ERIN_ARN)),),
+    )
+    assert len(edges) == 1
+    assert any(answer.conditional for answer in edges[0].evidence)

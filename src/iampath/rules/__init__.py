@@ -21,6 +21,7 @@ from iampath.rules.grant import (
     set_default_policy_version,
 )
 from iampath.rules.reach import (
+    assume_role,
     create_access_key,
     create_login_profile,
     update_login_profile,
@@ -69,6 +70,7 @@ RULES: dict[int, Rule] = {
     10: create_access_key,
     11: create_login_profile,
     12: update_login_profile,
+    14: assume_role,
 }
 
 

@@ -13,6 +13,7 @@ from iampath.account import AccountPermissions, can
 from iampath.edges import Edge
 from iampath.evaluator import Decision
 from iampath.snapshot import MAX_ACCESS_KEYS, Snapshot
+from iampath.trust import TrustRoute, evaluate_trust
 
 
 def _reach_each_user(
@@ -113,3 +114,39 @@ def update_login_profile(
         blocked=lambda has_password: not has_password,
         unblock_action=None,
     )
+
+
+ASSUME_ROLE = "sts:AssumeRole"
+
+
+def assume_role(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 14: sts:AssumeRole on a role -> reach line to that role.
+
+    D77: two questions, ALWAYS both, in this order (D92) - the role's trust
+    policy (evaluate_trust) and the asker's own policies (can):
+    - trust does not let the asker in -> no line;
+    - trust names the asker directly, or trusts "*" (D82) -> line unless the
+      asker's own policies EXPLICITLY deny it (IMPLICIT_DENY is fine here);
+    - trust names only the account -> line only if the asker's own policies
+      ALLOW it.
+    Roles whose trust policy could not be read get no line in (D84); a role
+    never gets a line to itself (D88). `snapshot` is unused: the account
+    layer already holds every role's trust policy (D86).
+    """
+    edges: list[Edge] = []
+    for role_arn, statements in account.role_trust.statements_by_role_arn.items():
+        if role_arn == asker_arn:
+            continue  # D88: a reach line to yourself changes nothing
+        trust = evaluate_trust(statements, asker_arn, ASSUME_ROLE)
+        if trust.decision != Decision.ALLOW:
+            continue
+        own = can(account, asker_arn, ASSUME_ROLE, role_arn)
+        if trust.route is TrustRoute.ACCOUNT:
+            allowed = own.decision == Decision.ALLOW
+        else:
+            allowed = own.decision != Decision.EXPLICIT_DENY
+        if allowed:
+            edges.append(Edge(asker_arn, role_arn, 14, (trust, own)))
+    return edges
