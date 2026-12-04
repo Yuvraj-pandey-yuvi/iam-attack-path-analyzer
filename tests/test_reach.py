@@ -9,6 +9,7 @@ from iampath.rules.reach import (
     assume_role,
     create_access_key,
     create_login_profile,
+    update_assume_role_policy,
     update_login_profile,
 )
 from iampath.snapshot import InlinePolicy, Role, Snapshot, User
@@ -344,3 +345,66 @@ def test_rule14_your_own_conditional_deny_makes_the_line_conditional():
     )
     assert len(edges) == 1
     assert any(answer.conditional for answer in edges[0].evidence)
+
+
+UPDATE_TRUST = "iam:UpdateAssumeRolePolicy"
+EC2_ONLY = {
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Effect": "Allow",
+            "Principal": {"Service": "ec2.amazonaws.com"},
+            "Action": ASSUME,
+        }
+    ],
+}
+
+
+def run_rule13(asker_arn, users=(), roles=()):
+    snapshot = Snapshot(account_id=ACCOUNT, users=users, roles=roles)
+    account = build_account_permissions(snapshot)
+    return account, update_assume_role_policy(account, snapshot, asker_arn)
+
+
+def test_rule13_rewriting_the_trust_policy_reaches_the_role():
+    # RoleA trusts only EC2 today; erin rewrites it to name herself.
+    erin = user("erin", allow(UPDATE_TRUST, ROLE_A_ARN))
+    account, edges = run_rule13(
+        ERIN_ARN, users=(erin,), roles=(role("RoleA", EC2_ONLY),)
+    )
+    update = can(account, ERIN_ARN, UPDATE_TRUST, ROLE_A_ARN)
+    own = can(account, ERIN_ARN, ASSUME, ROLE_A_ARN)
+    assert own.decision == Decision.IMPLICIT_DENY  # fine: she'll be named (D77)
+    assert edges == [Edge(ERIN_ARN, ROLE_A_ARN, 13, (update, own))]
+
+
+def test_rule13_your_own_deny_on_assume_role_still_blocks():
+    erin = user(
+        "erin",
+        allow(UPDATE_TRUST, ROLE_A_ARN),
+        {"Effect": "Deny", "Action": ASSUME, "Resource": "*"},
+    )
+    _, edges = run_rule13(ERIN_ARN, users=(erin,), roles=(role("RoleA", EC2_ONLY),))
+    assert edges == []
+
+
+def test_rule13_needs_its_own_permission_not_rule14s():
+    # The trust policy already names erin - that is rule 14's line, not 13's.
+    _, edges = run_rule13(
+        ERIN_ARN, users=(user("erin"),), roles=(role("RoleA", trusts(ERIN_ARN)),)
+    )
+    assert edges == []
+
+
+def test_rule13_targets_a_role_whose_trust_policy_is_unreadable():
+    # D94: the smudged sign gets replaced, so its content doesn't matter.
+    erin = user("erin", allow(UPDATE_TRUST, "*"))
+    _, edges = run_rule13(ERIN_ARN, users=(erin,), roles=(role("RoleB", {}),))
+    assert [edge.target for edge in edges] == [f"arn:aws:iam::{ACCOUNT}:role/RoleB"]
+
+
+def test_rule13_never_draws_a_line_from_a_role_to_itself():
+    # D88: RoleA may rewrite its own trust policy - that changes nothing.
+    role_a = role("RoleA", EC2_ONLY, allow(UPDATE_TRUST, "*"))
+    _, edges = run_rule13(ROLE_A_ARN, roles=(role_a,))
+    assert edges == []

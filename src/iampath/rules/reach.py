@@ -11,7 +11,7 @@ from typing import Any
 
 from iampath.account import AccountPermissions, can
 from iampath.edges import Edge
-from iampath.evaluator import Decision
+from iampath.evaluator import Decision, EvaluationResult
 from iampath.snapshot import MAX_ACCESS_KEYS, Snapshot
 from iampath.trust import TrustRoute, evaluate_trust
 
@@ -119,6 +119,18 @@ def update_login_profile(
 ASSUME_ROLE = "sts:AssumeRole"
 
 
+def _own_policies_let_in(route: TrustRoute, own: EvaluationResult) -> bool:
+    """D77: does the asker's own answer let them through this trust route?
+
+    Named directly or "*" (D82) -> yes unless an EXPLICIT Deny (a ban anywhere
+    wins; saying nothing is fine). Only the account trusted -> the asker's own
+    policies must ALLOW it. Shared by rules 13 and 14 (D95).
+    """
+    if route is TrustRoute.ACCOUNT:
+        return own.decision == Decision.ALLOW
+    return own.decision != Decision.EXPLICIT_DENY
+
+
 def assume_role(
     account: AccountPermissions, snapshot: Snapshot, asker_arn: str
 ) -> list[Edge]:
@@ -143,10 +155,31 @@ def assume_role(
         if trust.decision != Decision.ALLOW:
             continue
         own = can(account, asker_arn, ASSUME_ROLE, role_arn)
-        if trust.route is TrustRoute.ACCOUNT:
-            allowed = own.decision == Decision.ALLOW
-        else:
-            allowed = own.decision != Decision.EXPLICIT_DENY
-        if allowed:
+        if _own_policies_let_in(trust.route, own):
             edges.append(Edge(asker_arn, role_arn, 14, (trust, own)))
+    return edges
+
+
+def update_assume_role_policy(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 13: iam:UpdateAssumeRolePolicy on a role -> reach line to it.
+
+    The asker rewrites the role's trust policy to name itself, then assumes
+    the role. A trust policy naming you is enough on its own (D77), so the
+    only other question is the asker's own sts:AssumeRole answer (D95).
+    The CURRENT trust policy doesn't matter - it gets replaced - so a role
+    whose trust policy could not be read is a target too (D94). Evidence:
+    (update_answer, own_assume_answer), in the order asked (D92).
+    """
+    edges: list[Edge] = []
+    for role in snapshot.roles:
+        if role.arn == asker_arn:
+            continue  # D88: a reach line to yourself changes nothing
+        update = can(account, asker_arn, "iam:UpdateAssumeRolePolicy", role.arn)
+        if update.decision != Decision.ALLOW:
+            continue
+        own = can(account, asker_arn, ASSUME_ROLE, role.arn)
+        if _own_policies_let_in(TrustRoute.DIRECT, own):
+            edges.append(Edge(asker_arn, role.arn, 13, (update, own)))
     return edges

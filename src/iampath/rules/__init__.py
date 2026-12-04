@@ -24,6 +24,7 @@ from iampath.rules.reach import (
     assume_role,
     create_access_key,
     create_login_profile,
+    update_assume_role_policy,
     update_login_profile,
 )
 from iampath.snapshot import Snapshot
@@ -70,6 +71,7 @@ RULES: dict[int, Rule] = {
     10: create_access_key,
     11: create_login_profile,
     12: update_login_profile,
+    13: update_assume_role_policy,
     14: assume_role,
 }
 

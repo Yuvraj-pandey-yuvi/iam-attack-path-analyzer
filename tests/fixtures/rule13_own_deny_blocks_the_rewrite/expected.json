@@ -1,0 +1,7 @@
+{
+  "rules": [13],
+  "edges": [],
+  "admins": ["role/AdminRole"],
+  "shortest_paths": {},
+  "can_reach": {}
+}
