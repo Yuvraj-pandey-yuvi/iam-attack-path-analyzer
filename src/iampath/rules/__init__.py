@@ -20,6 +20,7 @@ from iampath.rules.grant import (
     put_user_policy,
     set_default_policy_version,
 )
+from iampath.rules.reach import create_access_key
 from iampath.snapshot import Snapshot
 
 RULE_KINDS = {
@@ -61,6 +62,7 @@ RULES: dict[int, Rule] = {
     7: put_group_policy,
     8: put_role_policy,
     9: add_user_to_group,
+    10: create_access_key,
 }
 
 
