@@ -20,6 +20,7 @@ from iampath.snapshot import (
     User,
     load_snapshot,
 )
+from iampath.trust import RoleTrust, read_trust_document
 
 ACCOUNT = "111122223333"
 ERIN = User(name="erin", arn=f"arn:aws:iam::{ACCOUNT}:user/erin")
@@ -29,7 +30,11 @@ ROLE_B = Role(name="RoleB", arn=f"arn:aws:iam::{ACCOUNT}:role/RoleB", trust_docu
 
 
 def test_account_permissions_fields_cannot_be_reassigned():
-    account = AccountPermissions(statements_by_arn={}, could_not_analyse={})
+    account = AccountPermissions(
+        statements_by_arn={},
+        could_not_analyse={},
+        role_trust=RoleTrust(statements_by_role_arn={}, could_not_read={}),
+    )
     with pytest.raises(dataclasses.FrozenInstanceError):
         account.statements_by_arn = {}  # type: ignore[misc]
 
@@ -289,3 +294,37 @@ def test_duplicate_arn_between_user_and_group_stops_the_build():
     message = f"duplicate ARN {ERIN.arn}: user/erin and group/Developers"
     with pytest.raises(ValueError, match="^" + re.escape(message) + "$"):
         build_account_permissions(snapshot)
+
+
+TRUSTS_ERIN = {
+    "Statement": {
+        "Effect": "Allow",
+        "Principal": {"AWS": ERIN.arn},
+        "Action": "sts:AssumeRole",
+    }
+}
+
+
+def test_account_permissions_needs_role_trust():
+    # D86: required on purpose - a forgotten trust read must be loud,
+    # never a silent "no role trusts anyone".
+    with pytest.raises(TypeError):
+        AccountPermissions(statements_by_arn={}, could_not_analyse={})  # type: ignore[call-arg]
+
+
+def test_every_roles_trust_policy_is_read_with_the_account():
+    role_b = dataclasses.replace(ROLE_B, trust_document=TRUSTS_ERIN)
+    account = build_account_permissions(account_with(roles=(role_b,)))
+    assert account.role_trust == RoleTrust(
+        statements_by_role_arn={ROLE_B.arn: read_trust_document(TRUSTS_ERIN, ACCOUNT)},
+        could_not_read={},
+    )
+
+
+def test_unreadable_trust_policy_keeps_the_role_as_an_asker():
+    # D84/D86: ROLE_A's trust policy is {} (no Statement). Only "who can
+    # become RoleA?" is unknown - its own permissions are still analysed.
+    account = build_account_permissions(account_with(roles=(ROLE_A_WITH_POLICY,)))
+    assert list(account.statements_by_arn) == [ROLE_A.arn]
+    assert account.could_not_analyse == {}
+    assert list(account.role_trust.could_not_read) == [ROLE_A.arn]

@@ -4,6 +4,7 @@ D54: everything is gathered up front, before any rule runs.
 D55: principals are keyed by ARN.
 D58/D68: duplicate ARNs across users, groups and roles reject the whole
 account (checked by build_label_by_arn).
+D86: every role's trust policy is read here too, once (role_trust).
 """
 
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from iampath.evaluator import (
 )
 from iampath.labels import build_label_by_arn
 from iampath.snapshot import Snapshot
+from iampath.trust import RoleTrust, build_role_trust
 
 
 @dataclass(frozen=True)
@@ -25,6 +27,9 @@ class AccountPermissions:
     # object; nothing may modify these dicts after the builder returns them.
     statements_by_arn: dict[str, tuple[Statement, ...]]
     could_not_analyse: dict[str, str]
+    # D86: who may become each role, read once up front. Required (no
+    # default): a forgotten trust read is a TypeError, never 'nobody'.
+    role_trust: RoleTrust
 
 
 def build_account_permissions(snapshot: Snapshot) -> AccountPermissions:
@@ -32,6 +37,8 @@ def build_account_permissions(snapshot: Snapshot) -> AccountPermissions:
 
     A principal whose policies can't be read (D19/D24) is recorded in
     could_not_analyse with the exact error; the scan carries on with the rest.
+    D86: every role's trust policy is read once too; an unreadable one goes
+    on role_trust.could_not_read (D84), never on could_not_analyse.
     """
     build_label_by_arn(snapshot)  # D58/D68: rejects duplicate ARNs; table unused
     groups_by_name = {group.name: group for group in snapshot.groups}
@@ -50,8 +57,11 @@ def build_account_permissions(snapshot: Snapshot) -> AccountPermissions:
             statements_by_arn[role.arn] = gather_role_statements(role, policies_by_arn)
         except ValueError as error:
             could_not_analyse[role.arn] = str(error)
+    role_trust = build_role_trust(snapshot)  # D86
     return AccountPermissions(
-        statements_by_arn=statements_by_arn, could_not_analyse=could_not_analyse
+        statements_by_arn=statements_by_arn,
+        could_not_analyse=could_not_analyse,
+        role_trust=role_trust,
     )
 
 

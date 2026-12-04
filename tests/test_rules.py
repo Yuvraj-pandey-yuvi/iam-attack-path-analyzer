@@ -2,6 +2,7 @@ from iampath.account import AccountPermissions
 from iampath.edges import Edge
 from iampath.rules import RULE_KINDS, RULES, find_edges
 from iampath.snapshot import Snapshot, User
+from iampath.trust import RoleTrust
 
 
 def test_rule_kinds_match_the_design():
@@ -24,8 +25,11 @@ ERIN_AND_FRANK = Snapshot(
     account_id=ACCOUNT,
     users=(User(name="erin", arn=ERIN_ARN), User(name="frank", arn=FRANK_ARN)),
 )
+NO_ROLE_TRUST = RoleTrust(statements_by_role_arn={}, could_not_read={})
 TWO_ANALYSED = AccountPermissions(
-    statements_by_arn={ERIN_ARN: (), FRANK_ARN: ()}, could_not_analyse={}
+    statements_by_arn={ERIN_ARN: (), FRANK_ARN: ()},
+    could_not_analyse={},
+    role_trust=NO_ROLE_TRUST,
 )
 
 
@@ -61,6 +65,7 @@ def test_find_edges_never_asks_a_principal_that_could_not_be_analysed():
     account = AccountPermissions(
         statements_by_arn={ERIN_ARN: ()},
         could_not_analyse={BROKEN_ARN: "user/broken: group X not found in snapshot"},
+        role_trust=NO_ROLE_TRUST,
     )
     assert find_edges(account, snapshot, {1: fake_rule(1)}) == [
         Edge(ERIN_ARN, TARGET_ARN, 1, ())

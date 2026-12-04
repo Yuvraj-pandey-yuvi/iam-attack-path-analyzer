@@ -13,7 +13,6 @@ from iampath.edges import Edge
 from iampath.labels import build_label_by_arn
 from iampath.rules import RULE_KINDS, RULES, Rule, find_edges
 from iampath.snapshot import Snapshot, User, load_snapshot
-from iampath.trust import build_role_trust
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 REQUIRED_FILES = ("snapshot.json", "expected.json")
@@ -339,7 +338,7 @@ def read_permissions(snapshot: Snapshot, label: str) -> AccountPermissions:
         account = build_account_permissions(snapshot)
     except ValueError as error:
         raise ValueError(f"{label}: {error}") from error
-    trust_by_role = build_role_trust(snapshot)
+    trust_by_role = account.role_trust  # D86: read once by the account layer
     problems = []
     if account.could_not_analyse:
         problems.append(
