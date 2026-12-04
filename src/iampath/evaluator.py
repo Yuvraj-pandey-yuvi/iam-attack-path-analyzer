@@ -166,7 +166,14 @@ def evaluate_statements(
             decision=Decision.EXPLICIT_DENY, matched_statements=tuple(hard_denies)
         )
     if not allows:
-        return EvaluationResult(decision=Decision.IMPLICIT_DENY)
+        # D93 (amends D18b): a conditional Deny alone is kept as evidence
+        # and flags the result. 'Denied unless MFA' matters when something
+        # else lets the asker in (a trust policy naming them, rule 14).
+        return EvaluationResult(
+            decision=Decision.IMPLICIT_DENY,
+            matched_statements=tuple(soft_denies),
+            conditional=bool(soft_denies),
+        )
 
     has_unconditional_allow = any(not allow.has_condition for allow in allows)
     conditional = (not has_unconditional_allow) or bool(soft_denies)

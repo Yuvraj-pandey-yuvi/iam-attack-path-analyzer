@@ -81,12 +81,12 @@ COMBINE_CASES = [
         (0, 1),
         id="d18a-allow-plus-soft-deny",
     ),
-    pytest.param(
+    pytest.param(  # D93: the conditional Deny is kept and flagged
         [DENY_KEY_IF_NO_MFA],
         KEY,
         Decision.IMPLICIT_DENY,
-        False,
-        (),
+        True,
+        (0,),
         id="d18b-soft-deny-alone",
     ),
     pytest.param(
