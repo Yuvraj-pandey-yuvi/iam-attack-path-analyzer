@@ -4,7 +4,7 @@ import pytest
 
 from iampath.account import build_account_permissions, can
 from iampath.edges import Edge
-from iampath.rules.reach import create_access_key
+from iampath.rules.reach import create_access_key, create_login_profile
 from iampath.snapshot import InlinePolicy, Role, Snapshot, User
 
 ACCOUNT = "111122223333"
@@ -18,7 +18,7 @@ def allow(action, resource):
     return {"Effect": "Allow", "Action": action, "Resource": resource}
 
 
-def user(name, *statements, access_key_count=None):
+def user(name, *statements, access_key_count=None, has_console_password=None):
     """A user whose one inline policy holds the given statements (if any)."""
     inline = ()
     if statements:
@@ -29,6 +29,7 @@ def user(name, *statements, access_key_count=None):
         arn=f"arn:aws:iam::{ACCOUNT}:user/{name}",
         inline_policies=inline,
         access_key_count=access_key_count,
+        has_console_password=has_console_password,
     )
 
 
@@ -99,3 +100,57 @@ def test_rule10_targets_users_only_never_roles():
     )
     _, edges = run_rule10(ERIN_ARN, (erin, frank), roles=(deploy,))
     assert [edge.target for edge in edges] == [FRANK_ARN]
+
+
+CREATE_LOGIN = "iam:CreateLoginProfile"
+DELETE_LOGIN = "iam:DeleteLoginProfile"
+
+
+def run_rule11(asker_arn, users):
+    snapshot = Snapshot(account_id=ACCOUNT, users=users)
+    account = build_account_permissions(snapshot)
+    return account, create_login_profile(account, snapshot, asker_arn)
+
+
+def test_rule11_reaches_a_user_without_a_password():
+    # Full Edge: also proves the helper passes rule=11, not a hard-coded 10.
+    erin = user("erin", allow(CREATE_LOGIN, FRANK_ARN))
+    frank = user("frank", has_console_password=False)
+    account, edges = run_rule11(ERIN_ARN, (erin, frank))
+    create = can(account, ERIN_ARN, CREATE_LOGIN, FRANK_ARN)
+    assert edges == [Edge(ERIN_ARN, FRANK_ARN, 11, (create,))]
+
+
+def test_rule11_unknown_password_keeps_the_line_unconfirmed():
+    # D30/D85: the label is rule 11's own fact, not rule 10's.
+    erin = user("erin", allow(CREATE_LOGIN, FRANK_ARN))
+    account, edges = run_rule11(ERIN_ARN, (erin, user("frank")))
+    create = can(account, ERIN_ARN, CREATE_LOGIN, FRANK_ARN)
+    assert edges == [
+        Edge(ERIN_ARN, FRANK_ARN, 11, (create,), ("has_console_password",))
+    ]
+
+
+def test_rule11_existing_password_and_delete_allowed_is_a_line_with_both():
+    # D89: delete frank's password, then create a new one (order asked).
+    erin = user("erin", allow(CREATE_LOGIN, FRANK_ARN), allow(DELETE_LOGIN, FRANK_ARN))
+    frank = user("frank", has_console_password=True)
+    account, edges = run_rule11(ERIN_ARN, (erin, frank))
+    create = can(account, ERIN_ARN, CREATE_LOGIN, FRANK_ARN)
+    delete = can(account, ERIN_ARN, DELETE_LOGIN, FRANK_ARN)
+    assert edges == [Edge(ERIN_ARN, FRANK_ARN, 11, (create, delete))]
+
+
+def test_rule11_existing_password_without_delete_is_no_line():
+    erin = user("erin", allow(CREATE_LOGIN, FRANK_ARN))
+    frank = user("frank", has_console_password=True)
+    _, edges = run_rule11(ERIN_ARN, (erin, frank))
+    assert edges == []
+
+
+def test_rule11_is_not_fooled_by_rule10s_action():
+    # Copy-paste guard: CreateAccessKey is rule 10's permission, not rule 11's.
+    erin = user("erin", allow(CREATE_KEY, FRANK_ARN))
+    frank = user("frank", has_console_password=False)
+    _, edges = run_rule11(ERIN_ARN, (erin, frank))
+    assert edges == []

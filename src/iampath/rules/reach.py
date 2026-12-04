@@ -71,3 +71,23 @@ def create_access_key(
         blocked=lambda count: count >= MAX_ACCESS_KEYS,
         unblock_action="iam:DeleteAccessKey",
     )
+
+
+def create_login_profile(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 11: iam:CreateLoginProfile on a user -> reach line to that user.
+
+    D89: the creator chooses the console password. Blocked when the user
+    already has one; deleting it (iam:DeleteLoginProfile) unblocks it.
+    """
+    return _reach_each_user(
+        account,
+        snapshot,
+        asker_arn,
+        action="iam:CreateLoginProfile",
+        rule=11,
+        fact="has_console_password",
+        blocked=lambda has_password: has_password,
+        unblock_action="iam:DeleteLoginProfile",
+    )
