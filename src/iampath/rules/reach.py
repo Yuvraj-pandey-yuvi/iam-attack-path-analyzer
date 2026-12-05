@@ -1,9 +1,10 @@
-"""Reach rules 10-14: who can become whom (D27, D64, D69).
+"""Reach rules 10-21: who can become whom (D27, D64, D69).
 
 A reach line means the asker can act AS the target. A line to yourself
 changes nothing - you are already yourself - so reach rules never draw one
 (D88), unlike grant rules (D71).
 Rules 10-12 share one loop, _reach_each_user (D90).
+The PassRole rules (15, 16, 17, 19, 21) share _pass_role_to_service (D98).
 """
 
 from collections.abc import Callable
@@ -13,7 +14,12 @@ from iampath.account import AccountPermissions, can
 from iampath.edges import Edge
 from iampath.evaluator import Decision, EvaluationResult
 from iampath.snapshot import MAX_ACCESS_KEYS, Snapshot
-from iampath.trust import ASSUME_ROLE, TrustRoute, evaluate_trust
+from iampath.trust import (
+    ASSUME_ROLE,
+    TrustRoute,
+    evaluate_service_trust,
+    evaluate_trust,
+)
 
 
 def _reach_each_user(
@@ -179,4 +185,43 @@ def update_assume_role_policy(
         own = can(account, asker_arn, ASSUME_ROLE, role.arn)
         if _own_policies_let_in(TrustRoute.DIRECT, own):
             edges.append(Edge(asker_arn, role.arn, 13, (update, own)))
+    return edges
+
+
+PASS_ROLE = "iam:PassRole"
+
+
+def _pass_role_to_service(
+    account: AccountPermissions,
+    snapshot: Snapshot,
+    asker_arn: str,
+    *,
+    service: str,
+    asks: tuple[tuple[str, str], ...],
+    rule: int,
+) -> list[Edge]:
+    """D98: the shared shape of the PassRole rules (15, 16, 17, 19, 21).
+
+    For each role: may the asker hand it over (iam:PassRole on the role),
+    does the role's trust policy let `service` in (D96/D97), and may the
+    asker do every (action, arn) in `asks`? All ALLOW -> a line to the role,
+    every answer as evidence in the order asked (D85). `asks` names a probe
+    ARN for things that don't exist yet (D98). Roles with unreadable trust
+    policies get no line (D84); never a line to yourself (D88).
+    `snapshot` is unused here: rules use it to build their probe ARNs.
+    """
+    edges: list[Edge] = []
+    for role_arn, statements in account.role_trust.statements_by_role_arn.items():
+        if role_arn == asker_arn:
+            continue  # D88: a reach line to yourself changes nothing
+        pass_role = can(account, asker_arn, PASS_ROLE, role_arn)
+        if pass_role.decision != Decision.ALLOW:
+            continue
+        trust = evaluate_service_trust(statements, service)
+        if trust.decision != Decision.ALLOW:
+            continue
+        answers = tuple(can(account, asker_arn, action, arn) for action, arn in asks)
+        if all(answer.decision == Decision.ALLOW for answer in answers):
+            evidence = (pass_role, trust, *answers)
+            edges.append(Edge(asker_arn, role_arn, rule, evidence))
     return edges

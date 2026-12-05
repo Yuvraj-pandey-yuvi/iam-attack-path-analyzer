@@ -6,6 +6,7 @@ from iampath.account import build_account_permissions, can
 from iampath.edges import Edge
 from iampath.evaluator import Decision
 from iampath.rules.reach import (
+    _pass_role_to_service,
     assume_role,
     create_access_key,
     create_login_profile,
@@ -13,7 +14,7 @@ from iampath.rules.reach import (
     update_login_profile,
 )
 from iampath.snapshot import InlinePolicy, Role, Snapshot, User
-from iampath.trust import TrustRoute, evaluate_trust
+from iampath.trust import TrustRoute, evaluate_service_trust, evaluate_trust
 
 ACCOUNT = "111122223333"
 ERIN_ARN = f"arn:aws:iam::{ACCOUNT}:user/erin"
@@ -408,3 +409,125 @@ def test_rule13_never_draws_a_line_from_a_role_to_itself():
     role_a = role("RoleA", EC2_ONLY, allow(UPDATE_TRUST, "*"))
     _, edges = run_rule13(ROLE_A_ARN, roles=(role_a,))
     assert edges == []
+
+
+# --- 7b: the shared PassRole helper (D98) ---
+PASS_ROLE = "iam:PassRole"
+LAMBDA = "lambda.amazonaws.com"
+CREATE_FUNCTION = "lambda:CreateFunction"
+INVOKE_FUNCTION = "lambda:InvokeFunction"
+# D98: the function doesn't exist yet - ask about a probe ARN in its shape.
+FUNCTION_PROBE = f"arn:aws:lambda:*:{ACCOUNT}:function:*"
+LAMBDA_ASKS = ((CREATE_FUNCTION, FUNCTION_PROBE), (INVOKE_FUNCTION, FUNCTION_PROBE))
+LAMBDA_CAN_ENTER = {
+    "Version": "2012-10-17",
+    "Statement": [
+        {"Effect": "Allow", "Principal": {"Service": LAMBDA}, "Action": ASSUME}
+    ],
+}
+ALL_LAMBDA_STEPS = (
+    allow(PASS_ROLE, ADMIN_ROLE_ARN),
+    allow(CREATE_FUNCTION, "*"),
+    allow(INVOKE_FUNCTION, "*"),
+)
+
+
+def run_pass_role(asker_arn, users=(), roles=()):
+    snapshot = Snapshot(account_id=ACCOUNT, users=users, roles=roles)
+    account = build_account_permissions(snapshot)
+    edges = _pass_role_to_service(
+        account, snapshot, asker_arn, service=LAMBDA, asks=LAMBDA_ASKS, rule=16
+    )
+    return account, edges
+
+
+def test_pass_role_every_answer_yes_is_a_line_with_every_answer_in_order():
+    erin = user("erin", *ALL_LAMBDA_STEPS)
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    account, edges = run_pass_role(ERIN_ARN, users=(erin,), roles=(admin,))
+    statements = account.role_trust.statements_by_role_arn[ADMIN_ROLE_ARN]
+    evidence = (
+        can(account, ERIN_ARN, PASS_ROLE, ADMIN_ROLE_ARN),
+        evaluate_service_trust(statements, LAMBDA),
+        can(account, ERIN_ARN, CREATE_FUNCTION, FUNCTION_PROBE),
+        can(account, ERIN_ARN, INVOKE_FUNCTION, FUNCTION_PROBE),
+    )
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 16, evidence)]
+
+
+def test_pass_role_without_pass_role_is_no_line():
+    erin = user("erin", allow(CREATE_FUNCTION, "*"), allow(INVOKE_FUNCTION, "*"))
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    _, edges = run_pass_role(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert edges == []
+
+
+def test_pass_role_role_that_does_not_trust_the_service_is_no_line():
+    # AdminRole trusts the whole account, not Lambda (D96: no fake path).
+    erin = user("erin", *ALL_LAMBDA_STEPS)
+    admin = role("AdminRole", trusts(ACCOUNT))
+    _, edges = run_pass_role(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert edges == []
+
+
+def test_pass_role_one_missing_service_action_is_no_line():
+    erin = user("erin", allow(PASS_ROLE, ADMIN_ROLE_ARN), allow(CREATE_FUNCTION, "*"))
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    _, edges = run_pass_role(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert edges == []
+
+
+def test_pass_role_never_draws_a_line_from_a_role_to_itself():
+    # D88: AdminRole may pass itself to Lambda - that changes nothing.
+    admin = role("AdminRole", LAMBDA_CAN_ENTER, *ALL_LAMBDA_STEPS)
+    _, edges = run_pass_role(ADMIN_ROLE_ARN, roles=(admin,))
+    assert edges == []
+
+
+def test_pass_role_no_line_into_a_role_whose_trust_policy_is_unreadable():
+    # D84: RoleB's trust policy is {} - only AdminRole is a target.
+    erin = user("erin", allow(PASS_ROLE, "*"), *ALL_LAMBDA_STEPS[1:])
+    roles = (role("AdminRole", LAMBDA_CAN_ENTER), role("RoleB", {}))
+    _, edges = run_pass_role(ERIN_ARN, users=(erin,), roles=roles)
+    assert [edge.target for edge in edges] == [ADMIN_ROLE_ARN]
+
+
+PROBE_CASES = [
+    pytest.param("*", True, id="P1-everything"),
+    pytest.param(f"arn:aws:lambda:*:{ACCOUNT}:function:*", True, id="P2-whole-account"),
+    pytest.param(
+        f"arn:aws:lambda:us-east-1:{ACCOUNT}:function:dev-*",
+        False,
+        id="P3-region-and-prefix-known-miss",
+    ),
+]
+
+
+@pytest.mark.parametrize(("resource", "line_expected"), PROBE_CASES)
+def test_pass_role_probe_arn_catches_account_wide_grants(resource, line_expected):
+    # D98 option B: P3 is a real path the probe misses (parked, never fake).
+    erin = user(
+        "erin",
+        allow(PASS_ROLE, ADMIN_ROLE_ARN),
+        allow(CREATE_FUNCTION, resource),
+        allow(INVOKE_FUNCTION, resource),
+    )
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    _, edges = run_pass_role(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert (len(edges) == 1) is line_expected
+
+
+def test_pass_role_passed_to_service_condition_makes_the_line_conditional():
+    # The usual guard: PassRole only "if iam:PassedToService = lambda" -> the
+    # evaluator can't check conditions, so the line stays, marked conditional.
+    guarded = allow(PASS_ROLE, ADMIN_ROLE_ARN)
+    guarded["Condition"] = {"StringEquals": {"iam:PassedToService": LAMBDA}}
+    erin = user("erin", guarded, *ALL_LAMBDA_STEPS[1:])
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    _, edges = run_pass_role(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert [answer.conditional for answer in edges[0].evidence] == [
+        True,
+        False,
+        False,
+        False,
+    ]
