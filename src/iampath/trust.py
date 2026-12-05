@@ -241,13 +241,24 @@ def evaluate_trust(
     describe that route's own Allow lines (plus any conditional Deny, D18).
     Every statement is read before deciding, so a broken one always raises.
     """
+    found: list[tuple[TrustRoute, TrustStatement]] = []
+    for statement in statements:
+        route = trust_statement_route(statement, asker_arn, action)
+        if route is not None:
+            found.append((route, statement))
+    return _combine_trust(found)
+
+
+def _combine_trust(found: list[tuple[TrustRoute, TrustStatement]]) -> TrustResult:
+    """D96: decide from the statements already found to be ABOUT the asker.
+
+    Shared by evaluate_trust (users/roles) and evaluate_service_trust (AWS
+    services), so the three boxes - hard Deny, Allow, soft Deny - live once.
+    """
     allows: list[tuple[TrustRoute, TrustStatement]] = []
     hard_denies: list[TrustStatement] = []
     soft_denies: list[TrustStatement] = []
-    for statement in statements:
-        route = trust_statement_route(statement, asker_arn, action)
-        if route is None:
-            continue
+    for route, statement in found:
         if statement.effect == "Allow":
             allows.append((route, statement))
         elif statement.condition:
