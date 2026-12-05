@@ -11,11 +11,19 @@ from iampath.rules.reach import (
     create_access_key,
     create_login_profile,
     pass_role_to_ec2,
+    pass_role_to_lambda_event_source,
     pass_role_to_lambda_invoke,
     update_assume_role_policy,
     update_login_profile,
 )
-from iampath.snapshot import InlinePolicy, InstanceProfile, Role, Snapshot, User
+from iampath.snapshot import (
+    EventSource,
+    InlinePolicy,
+    InstanceProfile,
+    Role,
+    Snapshot,
+    User,
+)
 from iampath.trust import TrustRoute, evaluate_service_trust, evaluate_trust
 
 ACCOUNT = "111122223333"
@@ -686,3 +694,141 @@ def test_rule16_is_not_fooled_by_rule15s_actions():
     admin = role("AdminRole", LAMBDA_CAN_ENTER)
     _, edges = run_rule16(ERIN_ARN, users=(erin,), roles=(admin,))
     assert edges == []
+
+
+# --- 7e: rule 17, PassRole + CreateFunction + CreateEventSourceMapping (D100) ---
+CREATE_MAPPING = "lambda:CreateEventSourceMapping"
+MAPPING_PROBE = f"arn:aws:lambda:*:{ACCOUNT}:event-source-mapping:*"
+QUEUE_PROBE = f"arn:aws:sqs:*:{ACCOUNT}:*"
+QUEUE_ARN = f"arn:aws:sqs:us-east-1:{ACCOUNT}:jobs"
+MAPPING_STEPS = (
+    allow(PASS_ROLE, ADMIN_ROLE_ARN),
+    allow(CREATE_FUNCTION, "*"),
+    allow(CREATE_MAPPING, "*"),
+)
+OWN_QUEUE = (allow("sqs:CreateQueue", "*"), allow("sqs:SendMessage", "*"))
+
+
+def run_rule17(asker_arn, users=(), roles=(), event_sources=None):
+    snapshot = Snapshot(
+        account_id=ACCOUNT, users=users, roles=roles, event_sources=event_sources
+    )
+    account = build_account_permissions(snapshot)
+    return account, pass_role_to_lambda_event_source(account, snapshot, asker_arn)
+
+
+def mapping_evidence(account, *fire):
+    """Rule 17's answers in the order asked: 4 base + how it fires (D85)."""
+    statements = account.role_trust.statements_by_role_arn[ADMIN_ROLE_ARN]
+    return (
+        can(account, ERIN_ARN, PASS_ROLE, ADMIN_ROLE_ARN),
+        evaluate_service_trust(statements, LAMBDA),
+        can(account, ERIN_ARN, CREATE_FUNCTION, FUNCTION_PROBE),
+        can(account, ERIN_ARN, CREATE_MAPPING, MAPPING_PROBE),
+        *(can(account, ERIN_ARN, action, arn) for action, arn in fire),
+    )
+
+
+def test_rule17_own_new_queue_is_a_confirmed_line_with_six_answers():
+    erin = user("erin", *MAPPING_STEPS, *OWN_QUEUE)
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    account, edges = run_rule17(ERIN_ARN, users=(erin,), roles=(admin,))
+    evidence = mapping_evidence(
+        account, ("sqs:CreateQueue", QUEUE_PROBE), ("sqs:SendMessage", QUEUE_PROBE)
+    )
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 17, evidence)]
+
+
+def test_rule17_uncollected_sources_keep_the_line_marked_unknown():
+    # D100 + D30: nobody looked for sources -> assume one, say so.
+    erin = user("erin", *MAPPING_STEPS)
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    account, edges = run_rule17(ERIN_ARN, users=(erin,), roles=(admin,))
+    expected = Edge(
+        ERIN_ARN, ADMIN_ROLE_ARN, 17, mapping_evidence(account), ("event_sources",)
+    )
+    assert edges == [expected]
+
+
+def test_rule17_looked_and_found_no_sources_is_no_line():
+    erin = user("erin", *MAPPING_STEPS)
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    _, edges = run_rule17(ERIN_ARN, users=(erin,), roles=(admin,), event_sources=())
+    assert edges == []
+
+
+@pytest.mark.parametrize(
+    ("kind", "arn", "write_action"),
+    [
+        pytest.param("sqs", QUEUE_ARN, "sqs:SendMessage", id="sqs"),
+        pytest.param(
+            "dynamodb",
+            f"arn:aws:dynamodb:us-east-1:{ACCOUNT}:table/orders",
+            "dynamodb:PutItem",
+            id="dynamodb",
+        ),
+        pytest.param(
+            "kinesis",
+            f"arn:aws:kinesis:us-east-1:{ACCOUNT}:stream/clicks",
+            "kinesis:PutRecord",
+            id="kinesis",
+        ),
+    ],
+)
+def test_rule17_existing_source_the_asker_can_write_to(kind, arn, write_action):
+    erin = user("erin", *MAPPING_STEPS, allow(write_action, arn))
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    account, edges = run_rule17(
+        ERIN_ARN,
+        users=(erin,),
+        roles=(admin,),
+        event_sources=(EventSource(kind, arn),),
+    )
+    evidence = mapping_evidence(account, (write_action, arn))
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 17, evidence)]
+
+
+def test_rule17_existing_source_the_asker_cannot_write_to_is_no_line():
+    erin = user("erin", *MAPPING_STEPS)
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    _, edges = run_rule17(
+        ERIN_ARN,
+        users=(erin,),
+        roles=(admin,),
+        event_sources=(EventSource("sqs", QUEUE_ARN),),
+    )
+    assert edges == []
+
+
+def test_rule17_own_queue_beats_unknown_sources():
+    # Her own queue proves the path, so nothing is left unknown.
+    erin = user("erin", *MAPPING_STEPS, *OWN_QUEUE)
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    _, edges = run_rule17(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert [edge.unknown_facts for edge in edges] == [()]
+
+
+def test_rule17_needs_create_event_source_mapping():
+    # Rule 16's steps (create + invoke) are not rule 17's.
+    erin = user("erin", *ALL_LAMBDA_STEPS, *OWN_QUEUE)
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    _, edges = run_rule17(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert edges == []
+
+
+def test_rule17_uses_a_source_the_asker_can_write_not_just_the_first():
+    # The jobs queue is closed to erin; the orders table is open.
+    table_arn = f"arn:aws:dynamodb:us-east-1:{ACCOUNT}:table/orders"
+    erin = user("erin", *MAPPING_STEPS, allow("dynamodb:PutItem", table_arn))
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    account, edges = run_rule17(
+        ERIN_ARN,
+        users=(erin,),
+        roles=(admin,),
+        event_sources=(
+            EventSource("sqs", QUEUE_ARN),
+            EventSource("dynamodb", table_arn),
+        ),
+    )
+    evidence = mapping_evidence(account, ("dynamodb:PutItem", table_arn))
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 17, evidence)]

@@ -200,6 +200,7 @@ def _pass_role_to_service(
     asks: tuple[tuple[str, str], ...],
     rule: int,
     more_asks: Callable[[str], tuple[tuple[str, str], ...]] = lambda _: (),
+    unknown_facts: tuple[str, ...] = (),
 ) -> list[Edge]:
     """D98: the shared shape of the PassRole rules (15, 16, 17, 19, 21).
 
@@ -209,8 +210,9 @@ def _pass_role_to_service(
     every answer as evidence in the order asked (D85). `asks` names a probe
     ARN for things that don't exist yet (D98). `more_asks(role_arn)` adds
     questions for one role only - e.g. rule 15's missing instance profile
-    (D99); default: none. Roles with unreadable trust policies get no line
-    (D84); never a line to yourself (D88).
+    (D99); default: none. `unknown_facts` is copied onto every line drawn
+    (rule 17's uncollected event sources, D100, D30). Roles with unreadable
+    trust policies get no line (D84); never a line to yourself (D88).
     `snapshot` is unused here: rules use it to build their probe ARNs.
     """
     edges: list[Edge] = []
@@ -229,7 +231,7 @@ def _pass_role_to_service(
         )
         if all(answer.decision == Decision.ALLOW for answer in answers):
             evidence = (pass_role, trust, *answers)
-            edges.append(Edge(asker_arn, role_arn, rule, evidence))
+            edges.append(Edge(asker_arn, role_arn, rule, evidence, unknown_facts))
     return edges
 
 
@@ -306,4 +308,80 @@ def pass_role_to_lambda_invoke(
         service=LAMBDA,
         asks=((CREATE_FUNCTION, probe), (INVOKE_FUNCTION, probe)),
         rule=16,
+    )
+
+
+CREATE_EVENT_SOURCE_MAPPING = "lambda:CreateEventSourceMapping"
+CREATE_QUEUE = "sqs:CreateQueue"
+SEND_MESSAGE = "sqs:SendMessage"
+# D100: how the asker makes each kind of existing source fire.
+WRITE_ACTION_BY_KIND = {
+    "dynamodb": "dynamodb:PutItem",
+    "kinesis": "kinesis:PutRecord",
+    "sqs": SEND_MESSAGE,
+}
+EVENT_SOURCES_FACT = "event_sources"
+
+Asks = tuple[tuple[str, str], ...]
+
+
+def _all_allowed(account: AccountPermissions, asker_arn: str, asks: Asks) -> bool:
+    return all(
+        can(account, asker_arn, action, arn).decision == Decision.ALLOW
+        for action, arn in asks
+    )
+
+
+def _how_to_fire(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> tuple[Asks, tuple[str, ...]] | None:
+    """D100: how can the asker make an event reach the function?
+
+    Returns (the questions that prove it, unknown facts), or None = no way.
+    1. Their own new queue (CreateQueue + SendMessage on a probe, D98).
+    2. Nobody collected event sources -> assume one, mark unknown (D30).
+    3. An existing source they can write to (first one found).
+    """
+    queue_probe = f"arn:aws:sqs:*:{snapshot.account_id}:*"
+    own_queue = ((CREATE_QUEUE, queue_probe), (SEND_MESSAGE, queue_probe))
+    if _all_allowed(account, asker_arn, own_queue):
+        return own_queue, ()
+    if snapshot.event_sources is None:
+        return (), (EVENT_SOURCES_FACT,)
+    for source in snapshot.event_sources:
+        write = ((WRITE_ACTION_BY_KIND[source.kind], source.arn),)
+        if _all_allowed(account, asker_arn, write):
+            return write, ()
+    return None
+
+
+def pass_role_to_lambda_event_source(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 17: iam:PassRole + lambda:CreateFunction + CreateEventSourceMapping.
+
+    Like rule 16, but instead of invoking the function the asker plugs it
+    into an event source; AWS runs it as the role when an event arrives
+    (D100). The asker must be able to make an event happen (_how_to_fire);
+    if nobody collected event sources the line is kept, marked unknown.
+    """
+    fire = _how_to_fire(account, snapshot, asker_arn)
+    if fire is None:
+        return []
+    fire_asks, unknown_facts = fire
+    account_id = snapshot.account_id
+    function_probe = _function_probe(account_id)
+    mapping_probe = f"arn:aws:lambda:*:{account_id}:event-source-mapping:*"
+    return _pass_role_to_service(
+        account,
+        snapshot,
+        asker_arn,
+        service=LAMBDA,
+        asks=(
+            (CREATE_FUNCTION, function_probe),
+            (CREATE_EVENT_SOURCE_MAPPING, mapping_probe),
+            *fire_asks,
+        ),
+        rule=17,
+        unknown_facts=unknown_facts,
     )
