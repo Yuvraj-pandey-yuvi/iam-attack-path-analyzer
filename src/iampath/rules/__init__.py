@@ -26,6 +26,7 @@ from iampath.rules.reach import (
     create_login_profile,
     pass_role_to_cloudformation,
     pass_role_to_ec2,
+    pass_role_to_ecs,
     pass_role_to_lambda_event_source,
     pass_role_to_lambda_invoke,
     run_command_on_instance,
@@ -85,6 +86,7 @@ RULES: dict[int, Rule] = {
     18: update_function_code,
     19: pass_role_to_cloudformation,
     20: run_command_on_instance,
+    21: pass_role_to_ecs,
 }
 
 

@@ -1,0 +1,13 @@
+{
+  "rules": [21],
+  "edges": [
+    {"from": "user/erin", "to": "role/AdminRole", "kind": "reach", "rule": 21}
+  ],
+  "admins": ["role/AdminRole"],
+  "shortest_paths": {
+    "user/erin": [["user/erin", "role/AdminRole"]]
+  },
+  "can_reach": {
+    "user/erin": ["role/AdminRole"]
+  }
+}

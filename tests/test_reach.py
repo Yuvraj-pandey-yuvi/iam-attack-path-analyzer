@@ -12,6 +12,7 @@ from iampath.rules.reach import (
     create_login_profile,
     pass_role_to_cloudformation,
     pass_role_to_ec2,
+    pass_role_to_ecs,
     pass_role_to_lambda_event_source,
     pass_role_to_lambda_invoke,
     run_command_on_instance,
@@ -1097,4 +1098,93 @@ def test_rule20_profile_missing_from_the_snapshot_is_no_line():
 
 def test_rule20_never_draws_a_line_from_a_role_to_itself():
     _, edges = run_rule20(ADMIN_ROLE_ARN, instances=(instance(),))
+    assert edges == []
+
+
+# --- 7i: rule 21, PassRole + ECS (D104) ---
+ECS_TASKS = "ecs-tasks.amazonaws.com"
+REGISTER = "ecs:RegisterTaskDefinition"
+RUN_TASK = "ecs:RunTask"
+CREATE_SERVICE = "ecs:CreateService"
+CREATE_CLUSTER = "ecs:CreateCluster"
+TASK_DEFINITION_PROBE = f"arn:aws:ecs:*:{ACCOUNT}:task-definition/*:*"
+SERVICE_PROBE = f"arn:aws:ecs:*:{ACCOUNT}:service/*/*"
+CLUSTER_PROBE = f"arn:aws:ecs:*:{ACCOUNT}:cluster/*"
+ECS_CAN_ENTER = {
+    "Version": "2012-10-17",
+    "Statement": [
+        {"Effect": "Allow", "Principal": {"Service": ECS_TASKS}, "Action": ASSUME}
+    ],
+}
+REGISTER_STEPS = (allow(PASS_ROLE, ADMIN_ROLE_ARN), allow(REGISTER, "*"))
+
+
+def run_rule21(asker_arn, users=(), roles=()):
+    snapshot = Snapshot(account_id=ACCOUNT, users=users, roles=roles)
+    account = build_account_permissions(snapshot)
+    return account, pass_role_to_ecs(account, snapshot, asker_arn)
+
+
+def ecs_evidence(account, *asks):
+    """Rule 21's answers: PassRole, trust, register, then start (+ cluster)."""
+    statements = account.role_trust.statements_by_role_arn[ADMIN_ROLE_ARN]
+    return (
+        can(account, ERIN_ARN, PASS_ROLE, ADMIN_ROLE_ARN),
+        evaluate_service_trust(statements, ECS_TASKS),
+        can(account, ERIN_ARN, REGISTER, TASK_DEFINITION_PROBE),
+        *(can(account, ERIN_ARN, action, arn) for action, arn in asks),
+    )
+
+
+def test_rule21_run_task_in_her_own_cluster_is_a_confirmed_line():
+    erin = user(
+        "erin", *REGISTER_STEPS, allow(RUN_TASK, "*"), allow(CREATE_CLUSTER, "*")
+    )
+    admin = role("AdminRole", ECS_CAN_ENTER)
+    account, edges = run_rule21(ERIN_ARN, users=(erin,), roles=(admin,))
+    evidence = ecs_evidence(
+        account, (RUN_TASK, TASK_DEFINITION_PROBE), (CREATE_CLUSTER, CLUSTER_PROBE)
+    )
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 21, evidence)]
+
+
+def test_rule21_without_create_cluster_keeps_the_line_marked_unknown():
+    # D104 + D30: a cluster may already exist - we don't collect clusters yet.
+    erin = user("erin", *REGISTER_STEPS, allow(RUN_TASK, "*"))
+    admin = role("AdminRole", ECS_CAN_ENTER)
+    account, edges = run_rule21(ERIN_ARN, users=(erin,), roles=(admin,))
+    evidence = ecs_evidence(account, (RUN_TASK, TASK_DEFINITION_PROBE))
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 21, evidence, ("ecs_clusters",))]
+
+
+def test_rule21_create_service_is_the_second_way():
+    erin = user(
+        "erin", *REGISTER_STEPS, allow(CREATE_SERVICE, "*"), allow(CREATE_CLUSTER, "*")
+    )
+    admin = role("AdminRole", ECS_CAN_ENTER)
+    account, edges = run_rule21(ERIN_ARN, users=(erin,), roles=(admin,))
+    evidence = ecs_evidence(
+        account, (CREATE_SERVICE, SERVICE_PROBE), (CREATE_CLUSTER, CLUSTER_PROBE)
+    )
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 21, evidence)]
+
+
+def test_rule21_no_way_to_start_a_task_is_no_line():
+    erin = user("erin", *REGISTER_STEPS, allow(CREATE_CLUSTER, "*"))
+    admin = role("AdminRole", ECS_CAN_ENTER)
+    _, edges = run_rule21(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert edges == []
+
+
+def test_rule21_needs_register_task_definition():
+    erin = user("erin", allow(PASS_ROLE, ADMIN_ROLE_ARN), allow(RUN_TASK, "*"))
+    admin = role("AdminRole", ECS_CAN_ENTER)
+    _, edges = run_rule21(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert edges == []
+
+
+def test_rule21_role_that_trusts_ec2_not_ecs_tasks_is_no_line():
+    erin = user("erin", *REGISTER_STEPS, allow(RUN_TASK, "*"))
+    admin = role("AdminRole", EC2_CAN_ENTER)
+    _, edges = run_rule21(ERIN_ARN, users=(erin,), roles=(admin,))
     assert edges == []

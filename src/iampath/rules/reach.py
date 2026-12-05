@@ -498,3 +498,47 @@ def run_command_on_instance(
         unknown_facts = (SSM_MANAGED_FACT,) if instance.ssm_managed is None else ()
         edges.append(Edge(asker_arn, target, 20, evidence, unknown_facts))
     return edges
+
+
+ECS_TASKS = "ecs-tasks.amazonaws.com"
+REGISTER_TASK_DEFINITION = "ecs:RegisterTaskDefinition"
+RUN_TASK = "ecs:RunTask"
+CREATE_SERVICE = "ecs:CreateService"
+CREATE_CLUSTER = "ecs:CreateCluster"
+ECS_CLUSTERS_FACT = "ecs_clusters"
+
+
+def pass_role_to_ecs(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 21: iam:PassRole + ECS task definition with the role as task role.
+
+    D104: register a task definition (probe, D98), then start it - RunTask,
+    else CreateService (first way that works, recorded, like D102/D103).
+    Tasks need a cluster, which the snapshot doesn't hold: CreateCluster ->
+    confirmed; otherwise the line is kept, marked "ecs_clusters" (D30, D101).
+    """
+    account_id = snapshot.account_id
+    task_definition_probe = f"arn:aws:ecs:*:{account_id}:task-definition/*:*"
+    run_task = ((RUN_TASK, task_definition_probe),)
+    create_service = ((CREATE_SERVICE, f"arn:aws:ecs:*:{account_id}:service/*/*"),)
+    if _all_allowed(account, asker_arn, run_task):
+        start = run_task
+    elif _all_allowed(account, asker_arn, create_service):
+        start = create_service
+    else:
+        return []
+    own_cluster = ((CREATE_CLUSTER, f"arn:aws:ecs:*:{account_id}:cluster/*"),)
+    if _all_allowed(account, asker_arn, own_cluster):
+        cluster, unknown_facts = own_cluster, ()
+    else:
+        cluster, unknown_facts = (), (ECS_CLUSTERS_FACT,)
+    return _pass_role_to_service(
+        account,
+        snapshot,
+        asker_arn,
+        service=ECS_TASKS,
+        asks=((REGISTER_TASK_DEFINITION, task_definition_probe), *start, *cluster),
+        rule=21,
+        unknown_facts=unknown_facts,
+    )

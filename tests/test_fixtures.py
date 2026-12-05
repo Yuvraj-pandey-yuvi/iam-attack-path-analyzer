@@ -1092,22 +1092,12 @@ def test_check_section_skips_later_rows_after_a_duplicate_arn(tmp_path):
         check_section(found, "edges")
 
 
-def test_check_section_edges_row_skips_rules_not_built_yet(tmp_path):
-    # The real RULES doesn't have rule 21 yet. Step 7 builds it: then this
-    # test needs another unbuilt rule, or goes once all 21 rules exist.
-    text = json.dumps(
-        {
-            "rules": [21],
-            "edges": [],
-            "admins": [],
-            "shortest_paths": {},
-            "can_reach": {},
-        }
-    )
-    found = make_case(tmp_path, text, MINIMAL_SNAPSHOT)
-    message = "rules not built yet: 21"
-    with pytest.raises(pytest.skip.Exception, match=f"^{re.escape(message)}$"):
-        check_section(found, "edges")
+def test_every_rule_kind_has_a_built_rule():
+    # Step 7 built rule 21, so all 21 exist. A rule missing from RULES would
+    # make its fixtures' edges rows skip quietly instead of running. (The
+    # skip itself is still tested with a fake table in
+    # test_check_edges_skips_naming_every_unbuilt_rule_in_number_order.)
+    assert sorted(RULES) == sorted(RULE_KINDS) == list(range(1, 22))
 
 
 EDGES_ACCOUNT = "111122223333"
