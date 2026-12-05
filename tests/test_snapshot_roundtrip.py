@@ -7,6 +7,7 @@ import pytest
 
 from iampath.snapshot import (
     Ec2Instance,
+    EventSource,
     Group,
     InlinePolicy,
     InstanceProfile,
@@ -108,3 +109,25 @@ def test_orphan_versions_are_refused():
     )
     with pytest.raises(ValueError, match="^" + re.escape(message) + "$"):
         snapshot_to_dict(orphaned)
+
+
+# --- 7e: event sources keep "unknown" and "none" apart (D100) ---
+@pytest.mark.parametrize(
+    "sources",
+    [
+        pytest.param(None, id="unknown"),
+        pytest.param((), id="looked-none"),
+        pytest.param(
+            (EventSource("kinesis", f"arn:aws:kinesis:us-east-1:{ACCOUNT}:stream/s"),),
+            id="one",
+        ),
+    ],
+)
+def test_event_sources_round_trip(sources):
+    snapshot = Snapshot(account_id=ACCOUNT, event_sources=sources)
+    text = json.dumps(snapshot_to_dict(snapshot))
+    assert load_snapshot(json.loads(text)).event_sources == sources
+
+
+def test_unknown_event_sources_are_written_as_null():
+    assert snapshot_to_dict(Snapshot(account_id=ACCOUNT))["event_sources"] is None

@@ -6,6 +6,7 @@ import pytest
 
 from iampath.snapshot import (
     Ec2Instance,
+    EventSource,
     Group,
     InstanceProfile,
     LambdaFunction,
@@ -146,5 +147,65 @@ def test_only_policies_with_old_versions_get_an_entry():
     ],
 )
 def test_load_snapshot_rejects(data, message):
+    with pytest.raises(ValueError, match="^" + re.escape(message) + "$"):
+        load_snapshot(data)
+
+
+# --- 7e: event sources (D100) ---
+QUEUE_ARN = f"arn:aws:sqs:us-east-1:{ACCOUNT}:jobs"
+TABLE_ARN = f"arn:aws:dynamodb:us-east-1:{ACCOUNT}:table/orders"
+QUEUE = {"kind": "sqs", "arn": QUEUE_ARN}
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        pytest.param({"account_id": ACCOUNT}, None, id="missing-is-unknown"),
+        pytest.param(
+            {"account_id": ACCOUNT, "event_sources": None}, None, id="null-is-unknown"
+        ),
+        pytest.param(
+            {"account_id": ACCOUNT, "event_sources": []}, (), id="empty-is-looked"
+        ),
+        pytest.param(
+            {
+                "account_id": ACCOUNT,
+                "event_sources": [QUEUE, {"kind": "dynamodb", "arn": TABLE_ARN}],
+            },
+            (EventSource("sqs", QUEUE_ARN), EventSource("dynamodb", TABLE_ARN)),
+            id="two-sources",
+        ),
+    ],
+)
+def test_load_event_sources(data, expected):
+    assert load_snapshot(data).event_sources == expected
+
+
+@pytest.mark.parametrize(
+    ("sources", "message"),
+    [
+        pytest.param(
+            "jobs", "snapshot: event_sources must be a list, got str", id="not-list"
+        ),
+        pytest.param(
+            [{"kind": "sqs"}],
+            "event_sources[0]: missing required field(s): arn",
+            id="no-arn",
+        ),
+        pytest.param(
+            [{"kind": "sns", "arn": QUEUE_ARN}],
+            f"event-source {QUEUE_ARN}: kind must be one of dynamodb, kinesis, sqs, "
+            "got 'sns'",
+            id="unknown-kind",
+        ),
+        pytest.param(
+            [QUEUE, QUEUE],
+            f"snapshot: event_sources has duplicate arn '{QUEUE_ARN}'",
+            id="duplicate",
+        ),
+    ],
+)
+def test_load_event_sources_rejects(sources, message):
+    data = {"account_id": ACCOUNT, "event_sources": sources}
     with pytest.raises(ValueError, match="^" + re.escape(message) + "$"):
         load_snapshot(data)

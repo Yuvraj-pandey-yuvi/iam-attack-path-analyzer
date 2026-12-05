@@ -83,6 +83,16 @@ class Ec2Instance:
     ssm_managed: bool | None = None
 
 
+# D100: the event sources rule 17 can plug a function into, by kind.
+EVENT_SOURCE_KINDS = frozenset({"dynamodb", "kinesis", "sqs"})
+
+
+@dataclass(frozen=True)
+class EventSource:
+    kind: str  # one of EVENT_SOURCE_KINDS
+    arn: str  # the queue / table / stream the asker would write to
+
+
 @dataclass(frozen=True)
 class Snapshot:
     account_id: str
@@ -97,6 +107,8 @@ class Snapshot:
     instance_profiles: tuple[InstanceProfile, ...] = ()
     lambda_functions: tuple[LambdaFunction, ...] = ()
     ec2_instances: tuple[Ec2Instance, ...] = ()
+    # D100: None = nobody looked (unknown, D30); () = looked, none found
+    event_sources: tuple[EventSource, ...] | None = None
 
 
 def _string_tuple(value: Any, who: str, field_name: str) -> tuple[str, ...]:
@@ -405,6 +417,21 @@ def _load_ec2_instance(data: Any, position: str) -> Ec2Instance:
     )
 
 
+EVENT_SOURCE_FIELDS = frozenset({"kind", "arn"})
+
+
+def _load_event_source(data: Any, position: str) -> EventSource:
+    """One JSON event source -> EventSource (D100, D31)."""
+    _check_object(data, position, EVENT_SOURCE_FIELDS, frozenset())
+    arn = _require_string(data["arn"], position, "arn")
+    who = f"event-source {arn}"
+    kind = _require_string(data["kind"], who, "kind")
+    if kind not in EVENT_SOURCE_KINDS:
+        allowed = ", ".join(sorted(EVENT_SOURCE_KINDS))
+        raise ValueError(f"{who}: kind must be one of {allowed}, got {kind!r}")
+    return EventSource(kind=kind, arn=arn)
+
+
 def _load_list(
     data: dict[str, Any], list_name: str, loader: Callable[[Any, str], Any]
 ) -> tuple[Any, ...]:
@@ -453,6 +480,7 @@ SNAPSHOT_OPTIONAL = frozenset(
         "instance_profiles",
         "lambda_functions",
         "ec2_instances",
+        "event_sources",
     }
 )
 
@@ -476,6 +504,11 @@ def load_snapshot(data: Any) -> Snapshot:
     _reject_duplicates(instance_profiles, "instance_profiles", "name")
     _reject_duplicates(lambda_functions, "lambda_functions", "arn")
     _reject_duplicates(ec2_instances, "ec2_instances", "arn")
+    # D100: missing or null -> None (unknown); a list -> looked (even if empty)
+    event_sources = None
+    if data.get("event_sources") is not None:
+        event_sources = _load_list(data, "event_sources", _load_event_source)
+        _reject_duplicates(event_sources, "event_sources", "arn")
     return Snapshot(
         account_id=account_id,
         users=users,
@@ -490,6 +523,7 @@ def load_snapshot(data: Any) -> Snapshot:
         instance_profiles=instance_profiles,
         lambda_functions=lambda_functions,
         ec2_instances=ec2_instances,
+        event_sources=event_sources,
     )
 
 
@@ -575,6 +609,15 @@ def _dump_ec2_instance(instance: Ec2Instance) -> dict[str, Any]:
     }
 
 
+def _dump_event_sources(
+    sources: tuple[EventSource, ...] | None,
+) -> list[dict[str, Any]] | None:
+    """None stays null (nobody looked); a tuple becomes a list, even empty (D100)."""
+    if sources is None:
+        return None
+    return [{"kind": source.kind, "arn": source.arn} for source in sources]
+
+
 def snapshot_to_dict(snapshot: Snapshot) -> dict[str, Any]:
     """Snapshot -> plain JSON-ready dict; load_snapshot reverses it (D32, D33)."""
     policy_arns = {policy.arn for policy in snapshot.managed_policies}
@@ -604,4 +647,5 @@ def snapshot_to_dict(snapshot: Snapshot) -> dict[str, Any]:
         "ec2_instances": [
             _dump_ec2_instance(instance) for instance in snapshot.ec2_instances
         ],
+        "event_sources": _dump_event_sources(snapshot.event_sources),
     }

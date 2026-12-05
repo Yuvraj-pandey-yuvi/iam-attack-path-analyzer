@@ -38,3 +38,8 @@ def test_snapshot_is_frozen():
     snapshot = Snapshot(account_id=ACCOUNT_ID)
     with pytest.raises(dataclasses.FrozenInstanceError):
         snapshot.users = ()
+
+
+def test_event_sources_default_to_unknown():
+    # D100: None = nobody looked; () would claim "looked, none found".
+    assert Snapshot(account_id=ACCOUNT_ID).event_sources is None
