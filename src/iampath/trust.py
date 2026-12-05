@@ -167,6 +167,7 @@ class TrustRoute(StrEnum):
     DIRECT = "direct"  # named by ARN: the trust policy alone is enough
     EVERYONE = "everyone"  # "*": treated like DIRECT, labelled (prove in a lab)
     ACCOUNT = "account"  # the whole account: asker's own policies must allow too
+    SERVICE = "service"  # an AWS service named in Principal.Service (D96, D97)
 
 
 def _trust_action_matches(statement: TrustStatement, action: str) -> bool:
@@ -219,7 +220,12 @@ def trust_statement_route(
 
 
 # D82: the order IS the ranking - the strongest way in comes first.
-ROUTE_RANK = (TrustRoute.DIRECT, TrustRoute.EVERYONE, TrustRoute.ACCOUNT)
+ROUTE_RANK = (
+    TrustRoute.DIRECT,
+    TrustRoute.EVERYONE,
+    TrustRoute.ACCOUNT,
+    TrustRoute.SERVICE,
+)
 
 
 @dataclass(frozen=True)
@@ -281,6 +287,41 @@ def _combine_trust(found: list[tuple[TrustRoute, TrustStatement]]) -> TrustResul
         matched_statements=best_lines + tuple(soft_denies),
         conditional=(not has_unconditional_line) or bool(soft_denies),
     )
+
+
+ASSUME_ROLE = "sts:AssumeRole"
+
+
+def _names_service(statement: TrustStatement, service: str) -> bool:
+    """D97: is this line about this AWS service?
+
+    An explicit Service entry counts for Allow and Deny. "*" counts only on a
+    Deny: unsure whether "*" lets a service in, so it may only keep one out
+    (an unknown may hide a path, never invent one - D30's idea).
+    """
+    for principal in statement.principals:
+        if principal.kind is PrincipalKind.SERVICE and principal.value == service:
+            return True
+        if principal.kind is PrincipalKind.EVERYONE and statement.effect == "Deny":
+            return True
+    return False
+
+
+def evaluate_service_trust(
+    statements: tuple[TrustStatement, ...], service: str
+) -> TrustResult:
+    """D96: may this AWS service (e.g. ec2.amazonaws.com) become the role?
+
+    Checker S: keeps the lines about the service and sts:AssumeRole, then the
+    shared _combine_trust decides. The account and a named user never name a
+    service. Every line's action part is read, so a broken one always raises.
+    """
+    found: list[tuple[TrustRoute, TrustStatement]] = []
+    for statement in statements:
+        action_ok = _trust_action_matches(statement, ASSUME_ROLE)
+        if action_ok and _names_service(statement, service):
+            found.append((TrustRoute.SERVICE, statement))
+    return _combine_trust(found)
 
 
 TRUST_DOCUMENT_KEYS = frozenset({"Version", "Id", "Statement"})

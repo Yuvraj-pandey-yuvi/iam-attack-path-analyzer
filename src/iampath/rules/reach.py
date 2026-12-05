@@ -13,7 +13,7 @@ from iampath.account import AccountPermissions, can
 from iampath.edges import Edge
 from iampath.evaluator import Decision, EvaluationResult
 from iampath.snapshot import MAX_ACCESS_KEYS, Snapshot
-from iampath.trust import TrustRoute, evaluate_trust
+from iampath.trust import ASSUME_ROLE, TrustRoute, evaluate_trust
 
 
 def _reach_each_user(
@@ -114,9 +114,6 @@ def update_login_profile(
         blocked=lambda has_password: not has_password,
         unblock_action=None,
     )
-
-
-ASSUME_ROLE = "sts:AssumeRole"
 
 
 def _own_policies_let_in(route: TrustRoute, own: EvaluationResult) -> bool:

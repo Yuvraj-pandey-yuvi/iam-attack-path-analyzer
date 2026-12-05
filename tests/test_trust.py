@@ -18,6 +18,7 @@ from iampath.trust import (
     TrustStatement,
     build_role_trust,
     classify_aws_principal,
+    evaluate_service_trust,
     evaluate_trust,
     read_principal,
     read_trust_document,
@@ -662,3 +663,102 @@ def test_chain_fixture_trust_end_to_end(asker, role, decision, route):
         ASSUME,
     )
     assert (result.decision, result.route) == (decision, route)
+
+
+# --- 7a-ii: evaluate_service_trust (D96, D97) ---
+EC2 = "ec2.amazonaws.com"
+LAMBDA = "lambda.amazonaws.com"
+SOURCE_ACCOUNT = {"StringEquals": {"aws:SourceAccount": ACCOUNT_ID}}
+ALLOW_EC2 = trust({"Service": EC2})
+ALLOW_EC2_IF_SOURCE = trust({"Service": EC2}, condition=SOURCE_ACCOUNT)
+ALLOW_LAMBDA = trust({"Service": LAMBDA})
+ALLOW_EC2_IN_LIST = trust({"Service": [LAMBDA, EC2]})
+ALLOW_EC2_TAG_SESSION = trust({"Service": EC2}, action="sts:TagSession")
+DENY_EC2 = trust({"Service": EC2}, effect="Deny")
+DENY_EC2_SOFT = trust({"Service": EC2}, effect="Deny", condition=SOURCE_ACCOUNT)
+DENY_AWS_EVERYONE = trust({"AWS": "*"}, effect="Deny")
+
+EVALUATE_SERVICE_TRUST_CASES = [
+    pytest.param((), TrustResult(Decision.IMPLICIT_DENY), id="1-no-statements"),
+    pytest.param(
+        (ALLOW_EC2,),
+        TrustResult(Decision.ALLOW, TrustRoute.SERVICE, (ALLOW_EC2,)),
+        id="2-service-named",
+    ),
+    pytest.param(
+        (ALLOW_EC2_IN_LIST,),
+        TrustResult(Decision.ALLOW, TrustRoute.SERVICE, (ALLOW_EC2_IN_LIST,)),
+        id="3-service-in-a-list",
+    ),
+    pytest.param(
+        (ALLOW_LAMBDA,), TrustResult(Decision.IMPLICIT_DENY), id="4-other-service"
+    ),
+    pytest.param(
+        (ALLOW_ACCOUNT,),
+        TrustResult(Decision.IMPLICIT_DENY),
+        id="5-account-never-names-a-service",
+    ),
+    pytest.param(
+        (ALLOW_EVERYONE,),
+        TrustResult(Decision.IMPLICIT_DENY),
+        id="6-allow-star-does-not-let-a-service-in",
+    ),
+    pytest.param(
+        (ALLOW_ERIN,), TrustResult(Decision.IMPLICIT_DENY), id="7-a-user-is-not-ec2"
+    ),
+    pytest.param(
+        (ALLOW_EC2, DENY_EC2),
+        TrustResult(Decision.EXPLICIT_DENY, matched_statements=(DENY_EC2,)),
+        id="8-ban-beats-pass",
+    ),
+    pytest.param(
+        (ALLOW_EC2, DENY_EVERYONE),
+        TrustResult(Decision.EXPLICIT_DENY, matched_statements=(DENY_EVERYONE,)),
+        id="9-deny-star-keeps-a-service-out",
+    ),
+    pytest.param(
+        (ALLOW_EC2, DENY_AWS_EVERYONE),
+        TrustResult(Decision.EXPLICIT_DENY, matched_statements=(DENY_AWS_EVERYONE,)),
+        id="10-deny-aws-star-keeps-a-service-out",
+    ),
+    pytest.param(
+        (ALLOW_EC2, DENY_EC2_SOFT),
+        TrustResult(
+            Decision.ALLOW,
+            TrustRoute.SERVICE,
+            (ALLOW_EC2, DENY_EC2_SOFT),
+            conditional=True,
+        ),
+        id="11-soft-ban-flags",
+    ),
+    pytest.param(
+        (ALLOW_EC2_IF_SOURCE,),
+        TrustResult(
+            Decision.ALLOW,
+            TrustRoute.SERVICE,
+            (ALLOW_EC2_IF_SOURCE,),
+            conditional=True,
+        ),
+        id="12-conditional-pass",
+    ),
+    pytest.param(
+        (ALLOW_EC2_TAG_SESSION,),
+        TrustResult(Decision.IMPLICIT_DENY),
+        id="13-other-action-ignored",
+    ),
+]
+
+
+@pytest.mark.parametrize(("statements", "expected"), EVALUATE_SERVICE_TRUST_CASES)
+def test_evaluate_service_trust(statements, expected):
+    assert evaluate_service_trust(statements, EC2) == expected
+
+
+def test_evaluate_service_trust_broken_statement_still_raises():
+    # D21: every line's action part is read, even after a ban.
+    broken = TrustStatement("Allow", (TrustedPrincipal(PrincipalKind.SERVICE, EC2),))
+    with pytest.raises(
+        ValueError,
+        match="^trust statement needs exactly one of Action / NotAction$",
+    ):
+        evaluate_service_trust((DENY_EC2, broken), EC2)
