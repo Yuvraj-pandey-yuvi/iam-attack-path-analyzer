@@ -1,4 +1,5 @@
 import dataclasses
+from collections import Counter
 
 import networkx as nx
 import pytest
@@ -6,7 +7,16 @@ import pytest
 from iampath.account import build_account_permissions
 from iampath.edges import Edge
 from iampath.graph import _add_nodes, build_graph, line_type
-from iampath.snapshot import Group, Role, Snapshot, User
+from iampath.labels import build_label_by_arn
+from iampath.rules import RULES, find_edges
+from iampath.snapshot import (
+    Group,
+    InlinePolicy,
+    LambdaFunction,
+    Role,
+    Snapshot,
+    User,
+)
 
 ACCOUNT = "111122223333"
 ERIN = User(name="erin", arn=f"arn:aws:iam::{ACCOUNT}:user/erin")
@@ -130,3 +140,100 @@ def test_an_edge_end_that_is_not_a_dot_is_our_bug(edge):
     snapshot = Snapshot(account_id=ACCOUNT, users=(ERIN,))
     with pytest.raises(KeyError, match=f"{FUNCTION_ARN} is not a user, group or role"):
         graph_of(snapshot, [edge])
+
+
+# D109: one small account, its map worked out BY HAND (not by the tool).
+DEPLOY_ROLE = Role(
+    name="DeployRole",
+    arn=f"arn:aws:iam::{ACCOUNT}:role/DeployRole",
+    trust_document={
+        "Statement": {
+            "Effect": "Allow",
+            "Principal": {"AWS": ERIN.arn},
+            "Action": "sts:AssumeRole",
+        }
+    },
+)
+FN_A = LambdaFunction(name="fn-a", arn=FUNCTION_ARN, role_arn=DEPLOY_ROLE.arn)
+FN_B = LambdaFunction(
+    name="fn-b",
+    arn=f"arn:aws:lambda:us-east-1:{ACCOUNT}:function:fn-b",
+    role_arn=DEPLOY_ROLE.arn,
+)
+ERIN_AT_WORK = dataclasses.replace(
+    ERIN_IN_DEVELOPERS,
+    inline_policies=(
+        InlinePolicy(
+            name="Work",
+            document={
+                "Statement": [
+                    {
+                        "Effect": "Allow",
+                        "Action": "sts:AssumeRole",
+                        "Resource": DEPLOY_ROLE.arn,
+                    },
+                    {
+                        "Effect": "Allow",
+                        "Action": "iam:AttachUserPolicy",
+                        "Resource": FRANK_TYPO.arn,
+                    },
+                    {
+                        "Effect": "Allow",
+                        "Action": "lambda:UpdateFunctionCode",
+                        "Resource": "*",
+                    },
+                    {
+                        "Effect": "Allow",
+                        "Action": "lambda:InvokeFunction",
+                        "Resource": FN_A.arn,
+                    },
+                ]
+            },
+        ),
+    ),
+)
+EXPECTED_ARROWS = [
+    ("user/erin", "user/frank", "grant", 3, ()),
+    ("user/erin", "role/DeployRole", "reach", 14, ()),
+    ("user/erin", "role/DeployRole", "reach", 18, ()),  # fn-a: Invoke proves it
+    ("user/erin", "role/DeployRole", "reach", 18, ("function_triggers",)),  # fn-b
+    ("user/erin", "group/Developers", "member_of", None, ()),
+]
+
+
+def describe_arrow(label_by_arn, source, target, data):
+    edge = data["edge"]
+    return (
+        label_by_arn[source],
+        label_by_arn[target],
+        line_type(data),
+        None if edge is None else edge.rule,
+        () if edge is None else edge.unknown_facts,
+    )
+
+
+def test_hand_computed_account_through_the_real_chain():
+    snapshot = Snapshot(
+        account_id=ACCOUNT,
+        users=(ERIN_AT_WORK, FRANK_TYPO),
+        groups=(DEVELOPERS,),
+        roles=(DEPLOY_ROLE,),
+        lambda_functions=(FN_A, FN_B),
+    )
+    account = build_account_permissions(snapshot)
+    graph = build_graph(snapshot, account, find_edges(account, snapshot, RULES))
+    label_by_arn = build_label_by_arn(snapshot)
+    found = Counter(
+        describe_arrow(label_by_arn, *arrow) for arrow in graph.edges(data=True)
+    )
+    assert found == Counter(EXPECTED_ARROWS)
+    has_error = {
+        data["label"]: data["could_not_analyse"] is not None
+        for _, data in graph.nodes(data=True)
+    }
+    assert has_error == {
+        "user/erin": False,
+        "user/frank": True,
+        "group/Developers": False,
+        "role/DeployRole": False,
+    }
