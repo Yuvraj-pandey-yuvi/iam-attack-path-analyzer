@@ -452,3 +452,49 @@ def pass_role_to_cloudformation(
     return _pass_role_to_service(
         account, snapshot, asker_arn, service=CLOUDFORMATION, asks=build, rule=19
     )
+
+
+SEND_COMMAND = "ssm:SendCommand"
+START_SESSION = "ssm:StartSession"
+SSM_MANAGED_FACT = "ssm_managed"
+
+
+def run_command_on_instance(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 20: Systems Manager on an EXISTING instance -> the instance's role.
+
+    Target = the role in the instance's profile (D29: no profile -> no line).
+    ssm_managed True -> line; None -> line marked unknown (D30); False -> none.
+    D103: two ways count, first that works is recorded - SendCommand on the
+    instance AND the AWS-RunShellScript document, else StartSession on the
+    instance AND the SSM-SessionManagerRunShell document. One line per
+    instance; none to yourself (D88) or to a role missing from the snapshot.
+    """
+    account_id = snapshot.account_id
+    command_document = "arn:aws:ssm:*::document/AWS-RunShellScript"
+    session_document = f"arn:aws:ssm:*:{account_id}:document/SSM-SessionManagerRunShell"
+    role_arn_by_name = {role.name: role.arn for role in snapshot.roles}
+    role_arn_by_profile = {
+        profile.arn: role_arn_by_name[name]
+        for profile in snapshot.instance_profiles
+        for name in profile.role_names
+        if name in role_arn_by_name
+    }
+    edges: list[Edge] = []
+    for instance in snapshot.ec2_instances:
+        target = role_arn_by_profile.get(instance.instance_profile_arn)
+        if target is None or target == asker_arn or instance.ssm_managed is False:
+            continue
+        command = ((SEND_COMMAND, instance.arn), (SEND_COMMAND, command_document))
+        session = ((START_SESSION, instance.arn), (START_SESSION, session_document))
+        if _all_allowed(account, asker_arn, command):
+            asks = command
+        elif _all_allowed(account, asker_arn, session):
+            asks = session
+        else:
+            continue
+        evidence = tuple(can(account, asker_arn, action, arn) for action, arn in asks)
+        unknown_facts = (SSM_MANAGED_FACT,) if instance.ssm_managed is None else ()
+        edges.append(Edge(asker_arn, target, 20, evidence, unknown_facts))
+    return edges

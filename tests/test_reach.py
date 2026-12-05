@@ -14,11 +14,13 @@ from iampath.rules.reach import (
     pass_role_to_ec2,
     pass_role_to_lambda_event_source,
     pass_role_to_lambda_invoke,
+    run_command_on_instance,
     update_assume_role_policy,
     update_function_code,
     update_login_profile,
 )
 from iampath.snapshot import (
+    Ec2Instance,
     EventSource,
     InlinePolicy,
     InstanceProfile,
@@ -997,4 +999,102 @@ def test_rule19_role_that_trusts_lambda_not_cloudformation_is_no_line():
     erin = user("erin", PASS_ADMIN, allow(CREATE_STACK, "*"))
     admin = role("AdminRole", LAMBDA_CAN_ENTER)
     _, edges = run_rule19(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert edges == []
+
+
+# --- 7h: rule 20, Systems Manager on an existing instance (D103) ---
+SEND_COMMAND = "ssm:SendCommand"
+START_SESSION = "ssm:StartSession"
+COMMAND_DOCUMENT = "arn:aws:ssm:*::document/AWS-RunShellScript"
+SESSION_DOCUMENT = f"arn:aws:ssm:*:{ACCOUNT}:document/SSM-SessionManagerRunShell"
+WEB_ARN = f"arn:aws:ec2:us-east-1:{ACCOUNT}:instance/i-0abc123"
+ADMIN_PROFILE = profile("AdminProfile", "AdminRole")
+
+
+def instance(profile_arn=ADMIN_PROFILE.arn, ssm_managed=True):
+    return Ec2Instance(
+        instance_id="i-0abc123",
+        arn=WEB_ARN,
+        instance_profile_arn=profile_arn,
+        ssm_managed=ssm_managed,
+    )
+
+
+def run_rule20(asker_arn, users=(), instances=(), profiles=(ADMIN_PROFILE,)):
+    admin = role("AdminRole", EC2_CAN_ENTER, allow("*", "*"))
+    snapshot = Snapshot(
+        account_id=ACCOUNT,
+        users=users,
+        roles=(admin,),
+        instance_profiles=profiles,
+        ec2_instances=instances,
+    )
+    account = build_account_permissions(snapshot)
+    return account, run_command_on_instance(account, snapshot, asker_arn)
+
+
+def ssm_evidence(account, action, document):
+    return (
+        can(account, ERIN_ARN, action, WEB_ARN),
+        can(account, ERIN_ARN, action, document),
+    )
+
+
+SEND_ANYWHERE = allow(SEND_COMMAND, "*")
+
+
+def test_rule20_send_command_is_a_line_to_the_instance_role():
+    erin = user("erin", SEND_ANYWHERE)
+    account, edges = run_rule20(ERIN_ARN, users=(erin,), instances=(instance(),))
+    evidence = ssm_evidence(account, SEND_COMMAND, COMMAND_DOCUMENT)
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 20, evidence)]
+
+
+def test_rule20_send_command_needs_the_document_too():
+    # D103: AWS checks the instance AND the document - instance alone is not enough.
+    erin = user("erin", allow(SEND_COMMAND, WEB_ARN))
+    _, edges = run_rule20(ERIN_ARN, users=(erin,), instances=(instance(),))
+    assert edges == []
+
+
+def test_rule20_start_session_is_the_second_way():
+    erin = user("erin", allow(START_SESSION, "*"))
+    account, edges = run_rule20(ERIN_ARN, users=(erin,), instances=(instance(),))
+    evidence = ssm_evidence(account, START_SESSION, SESSION_DOCUMENT)
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 20, evidence)]
+
+
+def test_rule20_unknown_ssm_managed_keeps_the_line_marked():
+    erin = user("erin", SEND_ANYWHERE)
+    account, edges = run_rule20(
+        ERIN_ARN, users=(erin,), instances=(instance(ssm_managed=None),)
+    )
+    evidence = ssm_evidence(account, SEND_COMMAND, COMMAND_DOCUMENT)
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 20, evidence, ("ssm_managed",))]
+
+
+def test_rule20_instance_not_ssm_managed_is_no_line():
+    erin = user("erin", SEND_ANYWHERE)
+    _, edges = run_rule20(
+        ERIN_ARN, users=(erin,), instances=(instance(ssm_managed=False),)
+    )
+    assert edges == []
+
+
+def test_rule20_instance_without_a_profile_is_no_line():
+    erin = user("erin", SEND_ANYWHERE)
+    _, edges = run_rule20(
+        ERIN_ARN, users=(erin,), instances=(instance(profile_arn=None),)
+    )
+    assert edges == []
+
+
+def test_rule20_profile_missing_from_the_snapshot_is_no_line():
+    erin = user("erin", SEND_ANYWHERE)
+    _, edges = run_rule20(ERIN_ARN, users=(erin,), instances=(instance(),), profiles=())
+    assert edges == []
+
+
+def test_rule20_never_draws_a_line_from_a_role_to_itself():
+    _, edges = run_rule20(ADMIN_ROLE_ARN, instances=(instance(),))
     assert edges == []
