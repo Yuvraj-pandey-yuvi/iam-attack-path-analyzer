@@ -385,3 +385,36 @@ def pass_role_to_lambda_event_source(
         rule=17,
         unknown_facts=unknown_facts,
     )
+
+
+UPDATE_FUNCTION_CODE = "lambda:UpdateFunctionCode"
+FUNCTION_TRIGGERS_FACT = "function_triggers"
+
+
+def update_function_code(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 18: lambda:UpdateFunctionCode on an EXISTING function -> its role.
+
+    No PassRole: the function already runs as the role; the asker swaps in
+    their own code. One line per function (several may share a role, like
+    rule 1). D101: may the asker also invoke it? Yes -> proven. No -> the
+    function may still run on its own triggers, which the snapshot doesn't
+    hold -> line kept, marked unknown (D30). Evidence is always
+    (update, invoke), even when invoke is a no (same shape, like D92).
+    No line to a role missing from the snapshot, none to yourself (D88).
+    """
+    role_arns = {role.arn for role in snapshot.roles}
+    edges: list[Edge] = []
+    for function in snapshot.lambda_functions:
+        target = function.role_arn
+        if target == asker_arn or target not in role_arns:
+            continue
+        update = can(account, asker_arn, UPDATE_FUNCTION_CODE, function.arn)
+        if update.decision != Decision.ALLOW:
+            continue
+        invoke = can(account, asker_arn, INVOKE_FUNCTION, function.arn)
+        proven = invoke.decision == Decision.ALLOW
+        unknown_facts = () if proven else (FUNCTION_TRIGGERS_FACT,)
+        edges.append(Edge(asker_arn, target, 18, (update, invoke), unknown_facts))
+    return edges

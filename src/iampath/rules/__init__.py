@@ -28,6 +28,7 @@ from iampath.rules.reach import (
     pass_role_to_lambda_event_source,
     pass_role_to_lambda_invoke,
     update_assume_role_policy,
+    update_function_code,
     update_login_profile,
 )
 from iampath.snapshot import Snapshot
@@ -79,6 +80,7 @@ RULES: dict[int, Rule] = {
     15: pass_role_to_ec2,
     16: pass_role_to_lambda_invoke,
     17: pass_role_to_lambda_event_source,
+    18: update_function_code,
 }
 
 

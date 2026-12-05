@@ -14,12 +14,14 @@ from iampath.rules.reach import (
     pass_role_to_lambda_event_source,
     pass_role_to_lambda_invoke,
     update_assume_role_policy,
+    update_function_code,
     update_login_profile,
 )
 from iampath.snapshot import (
     EventSource,
     InlinePolicy,
     InstanceProfile,
+    LambdaFunction,
     Role,
     Snapshot,
     User,
@@ -832,3 +834,95 @@ def test_rule17_uses_a_source_the_asker_can_write_not_just_the_first():
     )
     evidence = mapping_evidence(account, ("dynamodb:PutItem", table_arn))
     assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 17, evidence)]
+
+
+# --- 7f: rule 18, lambda:UpdateFunctionCode on an existing function (D101) ---
+UPDATE_CODE = "lambda:UpdateFunctionCode"
+DEPLOYER_ARN = f"arn:aws:lambda:us-east-1:{ACCOUNT}:function:Deployer"
+NIGHTLY_ARN = f"arn:aws:lambda:us-east-1:{ACCOUNT}:function:Nightly"
+
+
+def function(name, arn, role_arn=ADMIN_ROLE_ARN):
+    return LambdaFunction(name=name, arn=arn, role_arn=role_arn)
+
+
+DEPLOYER = function("Deployer", DEPLOYER_ARN)
+
+
+def run_rule18(asker_arn, users=(), roles=(), functions=(DEPLOYER,)):
+    snapshot = Snapshot(
+        account_id=ACCOUNT, users=users, roles=roles, lambda_functions=functions
+    )
+    account = build_account_permissions(snapshot)
+    return account, update_function_code(account, snapshot, asker_arn)
+
+
+def update_evidence(account, function_arn=DEPLOYER_ARN):
+    """Rule 18 always carries (update, invoke), in that order (D101)."""
+    return (
+        can(account, ERIN_ARN, UPDATE_CODE, function_arn),
+        can(account, ERIN_ARN, INVOKE_FUNCTION, function_arn),
+    )
+
+
+def test_rule18_update_and_invoke_is_a_proven_line():
+    erin = user("erin", allow(UPDATE_CODE, "*"), allow(INVOKE_FUNCTION, "*"))
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    account, edges = run_rule18(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 18, update_evidence(account))]
+
+
+def test_rule18_update_without_invoke_keeps_the_line_marked_unknown():
+    # D101 + D30: it may still run on its own triggers - say so.
+    erin = user("erin", allow(UPDATE_CODE, "*"))
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    account, edges = run_rule18(ERIN_ARN, users=(erin,), roles=(admin,))
+    expected = Edge(
+        ERIN_ARN, ADMIN_ROLE_ARN, 18, update_evidence(account), ("function_triggers",)
+    )
+    assert edges == [expected]
+
+
+def test_rule18_invoke_without_update_is_no_line():
+    erin = user("erin", allow(INVOKE_FUNCTION, "*"))
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    _, edges = run_rule18(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert edges == []
+
+
+def test_rule18_update_is_checked_on_each_function_arn():
+    # Erin may only update Deployer -> one line, through Deployer.
+    erin = user("erin", allow(UPDATE_CODE, DEPLOYER_ARN), allow(INVOKE_FUNCTION, "*"))
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    functions = (DEPLOYER, function("Nightly", NIGHTLY_ARN))
+    account, edges = run_rule18(
+        ERIN_ARN, users=(erin,), roles=(admin,), functions=functions
+    )
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 18, update_evidence(account))]
+
+
+def test_rule18_two_functions_with_one_role_are_two_lines():
+    erin = user("erin", allow(UPDATE_CODE, "*"), allow(INVOKE_FUNCTION, "*"))
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    functions = (DEPLOYER, function("Nightly", NIGHTLY_ARN))
+    account, edges = run_rule18(
+        ERIN_ARN, users=(erin,), roles=(admin,), functions=functions
+    )
+    assert edges == [
+        Edge(ERIN_ARN, ADMIN_ROLE_ARN, 18, update_evidence(account, DEPLOYER_ARN)),
+        Edge(ERIN_ARN, ADMIN_ROLE_ARN, 18, update_evidence(account, NIGHTLY_ARN)),
+    ]
+
+
+def test_rule18_no_line_to_a_role_missing_from_the_snapshot():
+    erin = user("erin", allow(UPDATE_CODE, "*"), allow(INVOKE_FUNCTION, "*"))
+    ghost = function("Old", NIGHTLY_ARN, f"arn:aws:iam::{ACCOUNT}:role/Deleted")
+    _, edges = run_rule18(ERIN_ARN, users=(erin,), functions=(ghost,))
+    assert edges == []
+
+
+def test_rule18_never_draws_a_line_from_a_role_to_itself():
+    # D88: AdminRole rewriting its own function changes nothing.
+    admin = role("AdminRole", LAMBDA_CAN_ENTER, allow("*", "*"))
+    _, edges = run_rule18(ADMIN_ROLE_ARN, roles=(admin,))
+    assert edges == []
