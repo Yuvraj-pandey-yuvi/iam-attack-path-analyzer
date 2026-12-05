@@ -25,6 +25,7 @@ from iampath.rules.reach import (
     create_access_key,
     create_login_profile,
     pass_role_to_ec2,
+    pass_role_to_lambda_invoke,
     update_assume_role_policy,
     update_login_profile,
 )
@@ -75,6 +76,7 @@ RULES: dict[int, Rule] = {
     13: update_assume_role_policy,
     14: assume_role,
     15: pass_role_to_ec2,
+    16: pass_role_to_lambda_invoke,
 }
 
 

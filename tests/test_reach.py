@@ -11,6 +11,7 @@ from iampath.rules.reach import (
     create_access_key,
     create_login_profile,
     pass_role_to_ec2,
+    pass_role_to_lambda_invoke,
     update_assume_role_policy,
     update_login_profile,
 )
@@ -641,4 +642,47 @@ def test_rule15_needs_run_instances():
         roles=(admin,),
         profiles=(profile("AdminProfile", "AdminRole"),),
     )
+    assert edges == []
+
+
+# --- 7d: rule 16, PassRole + lambda:CreateFunction + InvokeFunction ---
+def run_rule16(asker_arn, users=(), roles=()):
+    snapshot = Snapshot(account_id=ACCOUNT, users=users, roles=roles)
+    account = build_account_permissions(snapshot)
+    return account, pass_role_to_lambda_invoke(account, snapshot, asker_arn)
+
+
+def test_rule16_create_and_invoke_is_a_line_with_four_answers_in_order():
+    erin = user("erin", *ALL_LAMBDA_STEPS)
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    account, edges = run_rule16(ERIN_ARN, users=(erin,), roles=(admin,))
+    statements = account.role_trust.statements_by_role_arn[ADMIN_ROLE_ARN]
+    evidence = (
+        can(account, ERIN_ARN, PASS_ROLE, ADMIN_ROLE_ARN),
+        evaluate_service_trust(statements, LAMBDA),
+        can(account, ERIN_ARN, CREATE_FUNCTION, FUNCTION_PROBE),
+        can(account, ERIN_ARN, INVOKE_FUNCTION, FUNCTION_PROBE),
+    )
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 16, evidence)]
+
+
+def test_rule16_creating_without_invoking_is_no_line():
+    # Running the code is rule 16's last step; another trigger is rule 17's.
+    erin = user("erin", allow(PASS_ROLE, ADMIN_ROLE_ARN), allow(CREATE_FUNCTION, "*"))
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    _, edges = run_rule16(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert edges == []
+
+
+def test_rule16_role_that_trusts_ec2_not_lambda_is_no_line():
+    erin = user("erin", *ALL_LAMBDA_STEPS)
+    admin = role("AdminRole", EC2_CAN_ENTER)
+    _, edges = run_rule16(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert edges == []
+
+
+def test_rule16_is_not_fooled_by_rule15s_actions():
+    erin = user("erin", *EC2_STEPS)
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    _, edges = run_rule16(ERIN_ARN, users=(erin,), roles=(admin,))
     assert edges == []

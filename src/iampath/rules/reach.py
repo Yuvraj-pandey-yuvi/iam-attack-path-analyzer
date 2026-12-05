@@ -277,3 +277,33 @@ def pass_role_to_ec2(
         rule=15,
         more_asks=make_a_profile,
     )
+
+
+LAMBDA = "lambda.amazonaws.com"
+CREATE_FUNCTION = "lambda:CreateFunction"
+INVOKE_FUNCTION = "lambda:InvokeFunction"
+
+
+def _function_probe(account_id: str) -> str:
+    """D98: a new Lambda function's ARN - region and name chosen by the asker."""
+    return f"arn:aws:lambda:*:{account_id}:function:*"
+
+
+def pass_role_to_lambda_invoke(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 16: iam:PassRole + lambda:CreateFunction + lambda:InvokeFunction.
+
+    The asker creates a function that runs as the role, puts their own code
+    in it, and runs it - the code acts as the role. Lambda takes a role
+    directly (no wrapper, unlike EC2's instance profile, D99).
+    """
+    probe = _function_probe(snapshot.account_id)
+    return _pass_role_to_service(
+        account,
+        snapshot,
+        asker_arn,
+        service=LAMBDA,
+        asks=((CREATE_FUNCTION, probe), (INVOKE_FUNCTION, probe)),
+        rule=16,
+    )
