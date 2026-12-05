@@ -10,6 +10,7 @@ from iampath.rules.reach import (
     assume_role,
     create_access_key,
     create_login_profile,
+    pass_role_to_cloudformation,
     pass_role_to_ec2,
     pass_role_to_lambda_event_source,
     pass_role_to_lambda_invoke,
@@ -925,4 +926,75 @@ def test_rule18_never_draws_a_line_from_a_role_to_itself():
     # D88: AdminRole rewriting its own function changes nothing.
     admin = role("AdminRole", LAMBDA_CAN_ENTER, allow("*", "*"))
     _, edges = run_rule18(ADMIN_ROLE_ARN, roles=(admin,))
+    assert edges == []
+
+
+# --- 7g: rule 19, PassRole + CloudFormation (D102) ---
+CLOUDFORMATION = "cloudformation.amazonaws.com"
+CREATE_STACK = "cloudformation:CreateStack"
+CREATE_CHANGE_SET = "cloudformation:CreateChangeSet"
+EXECUTE_CHANGE_SET = "cloudformation:ExecuteChangeSet"
+STACK_PROBE = f"arn:aws:cloudformation:*:{ACCOUNT}:stack/*/*"
+CLOUDFORMATION_CAN_ENTER = {
+    "Version": "2012-10-17",
+    "Statement": [
+        {"Effect": "Allow", "Principal": {"Service": CLOUDFORMATION}, "Action": ASSUME}
+    ],
+}
+PASS_ADMIN = allow(PASS_ROLE, ADMIN_ROLE_ARN)
+CHANGE_SET_STEPS = (allow(CREATE_CHANGE_SET, "*"), allow(EXECUTE_CHANGE_SET, "*"))
+
+
+def run_rule19(asker_arn, users=(), roles=()):
+    snapshot = Snapshot(account_id=ACCOUNT, users=users, roles=roles)
+    account = build_account_permissions(snapshot)
+    return account, pass_role_to_cloudformation(account, snapshot, asker_arn)
+
+
+def stack_evidence(account, *build_actions):
+    """Rule 19's answers: PassRole, trust, then the build way used (D102)."""
+    statements = account.role_trust.statements_by_role_arn[ADMIN_ROLE_ARN]
+    return (
+        can(account, ERIN_ARN, PASS_ROLE, ADMIN_ROLE_ARN),
+        evaluate_service_trust(statements, CLOUDFORMATION),
+        *(can(account, ERIN_ARN, action, STACK_PROBE) for action in build_actions),
+    )
+
+
+def test_rule19_create_stack_is_a_line():
+    erin = user("erin", PASS_ADMIN, allow(CREATE_STACK, "*"))
+    admin = role("AdminRole", CLOUDFORMATION_CAN_ENTER)
+    account, edges = run_rule19(ERIN_ARN, users=(erin,), roles=(admin,))
+    evidence = stack_evidence(account, CREATE_STACK)
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 19, evidence)]
+
+
+def test_rule19_change_sets_work_when_create_stack_is_blocked():
+    # D102: "blocked CreateStack, forgot change sets" still lets erin in.
+    erin = user("erin", PASS_ADMIN, *CHANGE_SET_STEPS)
+    admin = role("AdminRole", CLOUDFORMATION_CAN_ENTER)
+    account, edges = run_rule19(ERIN_ARN, users=(erin,), roles=(admin,))
+    evidence = stack_evidence(account, CREATE_CHANGE_SET, EXECUTE_CHANGE_SET)
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 19, evidence)]
+
+
+def test_rule19_a_change_set_that_cannot_be_executed_is_no_line():
+    erin = user("erin", PASS_ADMIN, allow(CREATE_CHANGE_SET, "*"))
+    admin = role("AdminRole", CLOUDFORMATION_CAN_ENTER)
+    _, edges = run_rule19(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert edges == []
+
+
+def test_rule19_both_ways_allowed_records_create_stack():
+    erin = user("erin", PASS_ADMIN, allow(CREATE_STACK, "*"), *CHANGE_SET_STEPS)
+    admin = role("AdminRole", CLOUDFORMATION_CAN_ENTER)
+    account, edges = run_rule19(ERIN_ARN, users=(erin,), roles=(admin,))
+    evidence = stack_evidence(account, CREATE_STACK)
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 19, evidence)]
+
+
+def test_rule19_role_that_trusts_lambda_not_cloudformation_is_no_line():
+    erin = user("erin", PASS_ADMIN, allow(CREATE_STACK, "*"))
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    _, edges = run_rule19(ERIN_ARN, users=(erin,), roles=(admin,))
     assert edges == []

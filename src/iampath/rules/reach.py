@@ -418,3 +418,37 @@ def update_function_code(
         unknown_facts = () if proven else (FUNCTION_TRIGGERS_FACT,)
         edges.append(Edge(asker_arn, target, 18, (update, invoke), unknown_facts))
     return edges
+
+
+CLOUDFORMATION = "cloudformation.amazonaws.com"
+CREATE_STACK = "cloudformation:CreateStack"
+CREATE_CHANGE_SET = "cloudformation:CreateChangeSet"
+EXECUTE_CHANGE_SET = "cloudformation:ExecuteChangeSet"
+
+
+def pass_role_to_cloudformation(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 19: iam:PassRole + CloudFormation builds a template as the role.
+
+    The asker's template can say anything ("make erin admin"), and
+    CloudFormation builds it with the passed service role. D102: two ways
+    to start a build - CreateStack, or CreateChangeSet + ExecuteChangeSet;
+    blocking one doesn't block the attack, so the first way that works is
+    used and recorded in the evidence. Stack probe ARN per D98.
+    """
+    stack_probe = f"arn:aws:cloudformation:*:{snapshot.account_id}:stack/*/*"
+    direct = ((CREATE_STACK, stack_probe),)
+    change_set = (
+        (CREATE_CHANGE_SET, stack_probe),
+        (EXECUTE_CHANGE_SET, stack_probe),
+    )
+    if _all_allowed(account, asker_arn, direct):
+        build = direct
+    elif _all_allowed(account, asker_arn, change_set):
+        build = change_set
+    else:
+        return []
+    return _pass_role_to_service(
+        account, snapshot, asker_arn, service=CLOUDFORMATION, asks=build, rule=19
+    )
