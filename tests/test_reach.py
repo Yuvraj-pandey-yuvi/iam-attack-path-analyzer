@@ -10,10 +10,11 @@ from iampath.rules.reach import (
     assume_role,
     create_access_key,
     create_login_profile,
+    pass_role_to_ec2,
     update_assume_role_policy,
     update_login_profile,
 )
-from iampath.snapshot import InlinePolicy, Role, Snapshot, User
+from iampath.snapshot import InlinePolicy, InstanceProfile, Role, Snapshot, User
 from iampath.trust import TrustRoute, evaluate_service_trust, evaluate_trust
 
 ACCOUNT = "111122223333"
@@ -531,3 +532,113 @@ def test_pass_role_passed_to_service_condition_makes_the_line_conditional():
         False,
         False,
     ]
+
+
+# --- 7c: rule 15, PassRole + ec2:RunInstances (D99) ---
+EC2 = "ec2.amazonaws.com"
+RUN_INSTANCES = "ec2:RunInstances"
+CREATE_PROFILE = "iam:CreateInstanceProfile"
+ADD_ROLE = "iam:AddRoleToInstanceProfile"
+INSTANCE_PROBE = f"arn:aws:ec2:*:{ACCOUNT}:instance/*"
+PROFILE_PROBE = f"arn:aws:iam::{ACCOUNT}:instance-profile/*"
+EC2_CAN_ENTER = {
+    "Version": "2012-10-17",
+    "Statement": [{"Effect": "Allow", "Principal": {"Service": EC2}, "Action": ASSUME}],
+}
+EC2_STEPS = (allow(PASS_ROLE, ADMIN_ROLE_ARN), allow(RUN_INSTANCES, "*"))
+MAKE_A_PROFILE = (allow(CREATE_PROFILE, "*"), allow(ADD_ROLE, "*"))
+
+
+def profile(name, *role_names):
+    return InstanceProfile(
+        name=name,
+        arn=f"arn:aws:iam::{ACCOUNT}:instance-profile/{name}",
+        role_names=role_names,
+    )
+
+
+def run_rule15(asker_arn, users=(), roles=(), profiles=()):
+    snapshot = Snapshot(
+        account_id=ACCOUNT, users=users, roles=roles, instance_profiles=profiles
+    )
+    account = build_account_permissions(snapshot)
+    return account, pass_role_to_ec2(account, snapshot, asker_arn)
+
+
+def ec2_evidence(account, *more):
+    """The answers rule 15 carries, in the order asked (D85, D98)."""
+    statements = account.role_trust.statements_by_role_arn[ADMIN_ROLE_ARN]
+    return (
+        can(account, ERIN_ARN, PASS_ROLE, ADMIN_ROLE_ARN),
+        evaluate_service_trust(statements, EC2),
+        can(account, ERIN_ARN, RUN_INSTANCES, INSTANCE_PROBE),
+        *(can(account, ERIN_ARN, action, PROFILE_PROBE) for action in more),
+    )
+
+
+def test_rule15_role_already_in_a_profile_is_a_line_with_three_answers():
+    erin = user("erin", *EC2_STEPS)
+    admin = role("AdminRole", EC2_CAN_ENTER)
+    account, edges = run_rule15(
+        ERIN_ARN,
+        users=(erin,),
+        roles=(admin,),
+        profiles=(profile("AdminProfile", "AdminRole"),),
+    )
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 15, ec2_evidence(account))]
+
+
+def test_rule15_no_profile_but_can_make_one_is_a_line_with_five_answers():
+    # D99 (like D87/D89): the missing profile blocks; making one unblocks.
+    erin = user("erin", *EC2_STEPS, *MAKE_A_PROFILE)
+    admin = role("AdminRole", EC2_CAN_ENTER)
+    account, edges = run_rule15(ERIN_ARN, users=(erin,), roles=(admin,))
+    evidence = ec2_evidence(account, CREATE_PROFILE, ADD_ROLE)
+    assert edges == [Edge(ERIN_ARN, ADMIN_ROLE_ARN, 15, evidence)]
+
+
+def test_rule15_no_profile_and_cannot_make_one_is_no_line():
+    erin = user("erin", *EC2_STEPS)
+    admin = role("AdminRole", EC2_CAN_ENTER)
+    _, edges = run_rule15(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert edges == []
+
+
+def test_rule15_making_a_profile_needs_both_create_and_add():
+    erin = user("erin", *EC2_STEPS, allow(CREATE_PROFILE, "*"))
+    admin = role("AdminRole", EC2_CAN_ENTER)
+    _, edges = run_rule15(ERIN_ARN, users=(erin,), roles=(admin,))
+    assert edges == []
+
+
+def test_rule15_a_profile_holding_another_role_does_not_count():
+    erin = user("erin", *EC2_STEPS)
+    roles = (role("AdminRole", EC2_CAN_ENTER), role("RoleA", EC2_CAN_ENTER))
+    _, edges = run_rule15(
+        ERIN_ARN, users=(erin,), roles=roles, profiles=(profile("P", "RoleA"),)
+    )
+    assert edges == []
+
+
+def test_rule15_role_that_trusts_lambda_not_ec2_is_no_line():
+    erin = user("erin", *EC2_STEPS)
+    admin = role("AdminRole", LAMBDA_CAN_ENTER)
+    _, edges = run_rule15(
+        ERIN_ARN,
+        users=(erin,),
+        roles=(admin,),
+        profiles=(profile("AdminProfile", "AdminRole"),),
+    )
+    assert edges == []
+
+
+def test_rule15_needs_run_instances():
+    erin = user("erin", allow(PASS_ROLE, ADMIN_ROLE_ARN))
+    admin = role("AdminRole", EC2_CAN_ENTER)
+    _, edges = run_rule15(
+        ERIN_ARN,
+        users=(erin,),
+        roles=(admin,),
+        profiles=(profile("AdminProfile", "AdminRole"),),
+    )
+    assert edges == []

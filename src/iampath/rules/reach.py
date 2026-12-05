@@ -199,6 +199,7 @@ def _pass_role_to_service(
     service: str,
     asks: tuple[tuple[str, str], ...],
     rule: int,
+    more_asks: Callable[[str], tuple[tuple[str, str], ...]] = lambda _: (),
 ) -> list[Edge]:
     """D98: the shared shape of the PassRole rules (15, 16, 17, 19, 21).
 
@@ -206,8 +207,10 @@ def _pass_role_to_service(
     does the role's trust policy let `service` in (D96/D97), and may the
     asker do every (action, arn) in `asks`? All ALLOW -> a line to the role,
     every answer as evidence in the order asked (D85). `asks` names a probe
-    ARN for things that don't exist yet (D98). Roles with unreadable trust
-    policies get no line (D84); never a line to yourself (D88).
+    ARN for things that don't exist yet (D98). `more_asks(role_arn)` adds
+    questions for one role only - e.g. rule 15's missing instance profile
+    (D99); default: none. Roles with unreadable trust policies get no line
+    (D84); never a line to yourself (D88).
     `snapshot` is unused here: rules use it to build their probe ARNs.
     """
     edges: list[Edge] = []
@@ -220,8 +223,57 @@ def _pass_role_to_service(
         trust = evaluate_service_trust(statements, service)
         if trust.decision != Decision.ALLOW:
             continue
-        answers = tuple(can(account, asker_arn, action, arn) for action, arn in asks)
+        role_asks = asks + more_asks(role_arn)
+        answers = tuple(
+            can(account, asker_arn, action, arn) for action, arn in role_asks
+        )
         if all(answer.decision == Decision.ALLOW for answer in answers):
             evidence = (pass_role, trust, *answers)
             edges.append(Edge(asker_arn, role_arn, rule, evidence))
     return edges
+
+
+EC2 = "ec2.amazonaws.com"
+RUN_INSTANCES = "ec2:RunInstances"
+CREATE_INSTANCE_PROFILE = "iam:CreateInstanceProfile"
+ADD_ROLE_TO_INSTANCE_PROFILE = "iam:AddRoleToInstanceProfile"
+
+
+def pass_role_to_ec2(
+    account: AccountPermissions, snapshot: Snapshot, asker_arn: str
+) -> list[Edge]:
+    """Rule 15: iam:PassRole + ec2:RunInstances -> reach line to the role.
+
+    The asker launches an instance carrying the role and reads its
+    credentials from inside. EC2 only takes a role inside an instance
+    profile (D99): a role already in one -> 3 questions; a role in none ->
+    the asker must also create a profile and add the role (5 questions,
+    same block-and-unblock idea as D87/D89). Probe ARNs per D98.
+    """
+    account_id = snapshot.account_id
+    instance_probe = f"arn:aws:ec2:*:{account_id}:instance/*"
+    profile_probe = f"arn:aws:iam::{account_id}:instance-profile/*"
+    names_in_a_profile = {
+        name for profile in snapshot.instance_profiles for name in profile.role_names
+    }
+    arns_in_a_profile = {
+        role.arn for role in snapshot.roles if role.name in names_in_a_profile
+    }
+
+    def make_a_profile(role_arn: str) -> tuple[tuple[str, str], ...]:
+        if role_arn in arns_in_a_profile:
+            return ()  # already in a profile: nothing more to ask
+        return (
+            (CREATE_INSTANCE_PROFILE, profile_probe),
+            (ADD_ROLE_TO_INSTANCE_PROFILE, profile_probe),
+        )
+
+    return _pass_role_to_service(
+        account,
+        snapshot,
+        asker_arn,
+        service=EC2,
+        asks=((RUN_INSTANCES, instance_probe),),
+        rule=15,
+        more_asks=make_a_profile,
+    )
